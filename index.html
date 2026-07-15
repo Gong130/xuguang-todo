@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="本地优先的 DeepSeek 多智能体待办工作台">
+  <title>序光 · 智能待办</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div class="app-shell" id="appShell">
+  <aside class="sidebar" aria-label="主导航">
+    <div class="brand"><span class="brand-mark">✓</span><span>序光</span></div>
+    <nav>
+      <section class="nav-section">
+        <p class="nav-section-label">任务</p>
+        <ul class="nav-list">
+          <li><button class="nav-item is-active" data-view="tasks"><span>☷</span>全部任务<span class="count" id="allCount">0</span></button></li>
+          <li><button class="nav-item" data-filter="todo"><span>○</span>待处理<span class="count" id="todoCount">0</span></button></li>
+          <li><button class="nav-item" data-filter="doing"><span>◐</span>进行中<span class="count" id="doingCount">0</span></button></li>
+          <li><button class="nav-item" data-filter="current"><span>▶</span>当前进行<span class="count" id="currentCount">0</span></button></li>
+          <li><button class="nav-item" data-filter="done"><span>●</span>已完成<span class="count" id="doneCount">0</span></button></li>
+          <li><button class="nav-item" data-view="summary"><span>▤</span>每日总结</button></li>
+          <li><button class="nav-item" data-view="calendar"><span>▦</span>任务日历</button></li>
+        </ul>
+      </section>
+      <section class="nav-section">
+        <p class="nav-section-label">智能协作</p>
+        <ul class="nav-list">
+          <li><button class="nav-item" data-view="agents"><span>✦</span>Agent 工作台</button></li>
+          <li><button class="nav-item" data-view="settings"><span>⚙</span>DeepSeek 设置</button></li>
+        </ul>
+      </section>
+    </nav>
+    <div class="sidebar-footer">
+      <button class="nav-item" id="themeToggle"><span>◑</span><span id="themeText">深色模式</span></button>
+      <p class="storage-note">数据仅保存在本机 SQLite</p>
+    </div>
+  </aside>
+  <button class="sidebar-scrim" id="scrim" aria-label="关闭导航"></button>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn mobile-menu" id="menuButton" aria-label="打开导航">☰</button>
+      <label class="search" id="searchBox"><span aria-hidden="true">⌕</span><input class="search-input" id="searchInput" type="search" placeholder="搜索任务…"><kbd class="shortcut">/</kbd></label>
+      <button class="active-timer-bar" id="activeTimerBar" type="button" hidden><i></i><span id="activeTimerTitle"></span><strong id="activeTimerClock">00:00</strong><span aria-hidden="true">■</span></button>
+      <div class="topbar-actions"><button class="btn btn-primary" id="newTaskTop"><span>＋</span><span class="btn-label">新建任务</span></button></div>
+    </header>
+
+    <section class="page" id="tasksView">
+      <div class="page-header"><div><h1 class="page-title">今天，专注重要的事</h1><p class="page-subtitle" id="todayLabel"></p></div><div class="page-actions"><div class="view-switch" role="group" aria-label="任务视图"><button class="view-switch-btn is-active" id="listViewButton" type="button">☷ 列表</button><button class="view-switch-btn" id="boardViewButton" type="button">▦ 看板</button></div><button class="btn" id="batchModeButton" type="button">☑ 批量操作</button><button class="btn" id="openAgents">✦ 智能规划</button></div></div>
+      <div class="stats-grid">
+        <article class="stat-card"><div class="stat-label">待处理</div><div class="stat-value" id="statTodo">0</div><div class="stat-hint">等待开始</div></article>
+        <article class="stat-card"><div class="stat-label">进行中</div><div class="stat-value" id="statDoing">0</div><div class="stat-hint">保持专注</div></article>
+        <article class="stat-card"><div class="stat-label">今日到期</div><div class="stat-value" id="statToday">0</div><div class="stat-hint">优先处理</div></article>
+        <article class="stat-card"><div class="stat-label">完成率</div><div class="stat-value" id="statRate">0%</div><div class="stat-hint">所有任务</div></article>
+      </div>
+      <form class="quick-add" id="quickForm">
+        <input class="quick-add-input" id="quickTitle" maxlength="500" placeholder="例如：明天下午3点完成周报 #工作 高优先级 预计30分钟" aria-label="用自然语言添加任务" required>
+        <button class="btn" id="quickManualButton" type="button"><span>＋</span><span class="btn-label">普通添加</span></button>
+        <button class="btn btn-primary" id="quickAddButton" type="submit"><span>✦</span><span class="btn-label">智能添加</span></button>
+        <span class="quick-add-hint">按 Enter 使用智能识别；“普通添加”会把输入内容原样作为标题，不调用 AI</span>
+      </form>
+      <div class="toolbar">
+        <div class="toolbar-group" role="group" aria-label="状态筛选">
+          <button class="filter-chip is-active" data-status="all">全部</button><button class="filter-chip" data-status="todo">待处理</button><button class="filter-chip" data-status="doing">进行中</button><button class="filter-chip" data-status="current">当前进行</button><button class="filter-chip" data-status="done">已完成</button>
+        </div>
+        <div class="toolbar-group">
+          <select class="select" id="tagFilter" aria-label="按标签筛选"><option value="">全部标签</option></select>
+          <button class="btn btn-sm" id="manageTags" type="button">管理标签</button>
+          <select class="select" id="priorityFilter" aria-label="优先级筛选"><option value="">全部优先级</option><option value="urgent">紧急</option><option value="high">高</option><option value="medium">中</option><option value="low">低</option></select>
+        </div>
+      </div>
+      <div class="batch-bar" id="batchBar" hidden>
+        <strong id="batchCount">已选择 0 项</strong>
+        <button class="btn btn-sm" id="batchSelectVisible" type="button">选择当前结果</button>
+        <select class="select" id="batchStatus" aria-label="批量状态"><option value="">状态不变</option><option value="todo">设为待处理</option><option value="doing">设为进行中</option><option value="done">设为已完成</option><option value="archived">归档</option></select>
+        <select class="select" id="batchPriority" aria-label="批量优先级"><option value="">优先级不变</option><option value="urgent">紧急</option><option value="high">高</option><option value="medium">中</option><option value="low">低</option></select>
+        <input class="input" id="batchTag" list="tagSuggestions" placeholder="添加标签">
+        <input class="input" id="batchDue" type="datetime-local" aria-label="批量截止时间">
+        <button class="btn btn-primary btn-sm" id="batchApply" type="button">应用修改</button>
+        <button class="btn btn-danger btn-sm" id="batchDelete" type="button">删除</button>
+      </div>
+      <ul class="task-list" id="taskList"></ul>
+      <div class="kanban-board" id="kanbanBoard" hidden></div>
+      <div class="empty-state" id="emptyState" hidden><div class="empty-state-inner"><div class="empty-icon">✓</div><h2 class="empty-title">这里很清爽</h2><p class="empty-text">添加一个任务，或让多 Agent 帮你把目标拆成行动。</p><button class="btn btn-primary" id="emptyAdd">添加第一个任务</button></div></div>
+    </section>
+
+    <section class="page" id="summaryView" hidden>
+      <div class="page-header">
+        <div><h1 class="page-title">每日总结</h1><p class="page-subtitle">回顾完成的事情，记录收获，并为明天留下一条清晰路径。</p></div>
+        <div class="page-actions"><label class="summary-date-label"><span>复盘日期</span><input class="input" id="summaryDate" type="date"></label></div>
+      </div>
+      <div class="stats-grid summary-stats">
+        <article class="stat-card"><div class="stat-label">完成任务</div><div class="stat-value" id="summaryCount">0</div><div class="stat-hint">当天标记完成</div></article>
+        <article class="stat-card"><div class="stat-label">预计投入</div><div class="stat-value" id="summaryMinutes">0 分钟</div><div class="stat-hint">基于任务预计用时</div></article>
+        <article class="stat-card"><div class="stat-label">高优先级成果</div><div class="stat-value" id="summaryHigh">0</div><div class="stat-hint">紧急及高优先级</div></article>
+      </div>
+      <div class="summary-layout">
+        <section class="agent-panel summary-card">
+          <div class="agent-panel-header"><h2 class="agent-panel-title">✓ 当天完成</h2><span class="summary-count-label" id="summaryTaskLabel">0 项</span></div>
+          <ul class="summary-task-list" id="summaryTaskList"></ul>
+          <div class="summary-empty" id="summaryEmpty" hidden>这一天还没有已完成的任务。</div>
+        </section>
+        <section class="agent-panel summary-card">
+          <div class="agent-panel-header"><h2 class="agent-panel-title">✦ AI 复盘</h2><button class="btn btn-primary btn-sm" id="generateSummary">生成总结</button></div>
+          <div class="summary-ai" id="aiSummary"><p>完成任务后，可以让 DeepSeek 帮你提炼成果和明日建议。</p></div>
+        </section>
+        <section class="agent-panel summary-card summary-notes-card">
+          <div class="agent-panel-header"><h2 class="agent-panel-title">我的记录</h2><span class="save-status" id="summarySaveStatus"></span></div>
+          <form class="summary-form" id="summaryForm">
+            <label class="field"><span class="field-label">今天的收获与感受</span><textarea class="textarea" id="summaryNotes" placeholder="哪些事情推进得很好？遇到了什么阻碍？"></textarea></label>
+            <label class="field"><span class="field-label">明天最重要的事</span><textarea class="textarea" id="tomorrowPlan" placeholder="明天首先要完成什么？"></textarea></label>
+            <div class="summary-form-actions"><button class="btn btn-primary" type="submit">保存复盘</button></div>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <section class="page" id="calendarView" hidden>
+      <div class="page-header">
+        <div><h1 class="page-title">任务日历</h1><p class="page-subtitle">从月历查看截止安排，点击日期即可浏览或添加当天任务。</p></div>
+        <div class="page-actions calendar-nav"><button class="icon-btn" id="calendarPrev" aria-label="上个月">‹</button><button class="btn" id="calendarToday">今天</button><button class="icon-btn" id="calendarNext" aria-label="下个月">›</button></div>
+      </div>
+      <div class="calendar-layout">
+        <section class="calendar-panel">
+          <div class="calendar-panel-header"><h2 id="calendarMonthLabel"></h2><span class="calendar-legend"><i></i> 截止任务</span></div>
+          <div class="calendar-weekdays" aria-hidden="true"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+          <div class="calendar-grid" id="calendarGrid"></div>
+        </section>
+        <aside class="calendar-agenda agent-panel">
+          <div class="agent-panel-header"><div><p class="calendar-agenda-kicker">当天安排</p><h2 class="agent-panel-title" id="calendarSelectedLabel"></h2></div><button class="btn btn-primary btn-sm" id="calendarAddTask">＋ 新建</button></div>
+          <div class="calendar-agenda-list" id="calendarAgendaList"></div>
+          <div class="summary-empty" id="calendarAgendaEmpty" hidden>当天没有截止任务。</div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="page" id="agentsView" hidden>
+      <div class="page-header"><div><h1 class="page-title">多 Agent 智能规划</h1><p class="page-subtitle">4 位专家结合现有任务并行思考，自动生成排期、标签、预计时间、子任务和完成标准。</p></div></div>
+      <div class="agent-layout">
+        <div class="agent-panel">
+          <div class="agent-panel-header"><h2 class="agent-panel-title">规划对话</h2><span class="agent-status" id="agentStatus">等待目标</span></div>
+          <div class="chat-messages" id="chatMessages"><div class="message"><div class="message-bubble">告诉我一个想完成的目标，例如“月底前完成个人作品集并上线”。我会让多位 Agent 分别拆解、排序、排期和审阅。</div></div></div>
+          <form class="chat-compose" id="agentForm"><textarea class="textarea" id="objective" rows="3" placeholder="描述想实现的结果，例如：完成作品集并上线；也可以写明风格、资源和限制…" required></textarea><div class="planning-options"><label><span>期望完成日期</span><input class="input" id="planDeadline" type="date"></label><label><span>每天可投入</span><div class="input-with-unit"><input class="input" id="planDailyMinutes" type="number" min="15" step="15" placeholder="可选"><i>分钟</i></div></label></div><button class="btn btn-primary" id="planButton" type="submit">智能生成任务</button></form>
+        </div>
+        <aside class="agent-panel"><div class="agent-panel-header"><h2 class="agent-panel-title">协作团队</h2></div><div class="agent-list" id="agentList"></div></aside>
+      </div>
+    </section>
+
+    <section class="page" id="settingsView" hidden>
+      <div class="page-header"><div><h1 class="page-title">DeepSeek 设置</h1><p class="page-subtitle">API Key 保存在本地数据库，不会发送给除 DeepSeek 以外的服务。</p></div></div>
+      <div class="agent-panel"><form id="settingsForm" class="modal-body form-grid">
+        <label class="field field-full"><span class="field-label">API Key</span><input class="input" id="apiKey" type="password" autocomplete="off" placeholder="sk-…"><span class="field-hint" id="keyHint">尚未配置</span></label>
+        <label class="field field-full"><span class="field-label">API 地址</span><input class="input" id="baseUrl" type="url" value="https://api.deepseek.com" required></label>
+        <label class="field field-full"><span class="field-label">模型</span><select class="select" id="model"><option value="deepseek-v4-flash">DeepSeek V4 Flash（推荐）</option><option value="deepseek-v4-pro">DeepSeek V4 Pro</option><option value="deepseek-chat">deepseek-chat（旧兼容名）</option><option value="deepseek-reasoner">deepseek-reasoner（旧兼容名）</option></select></label>
+        <div class="field field-full"><button class="btn btn-primary" type="submit">保存设置</button><p class="field-hint">留空 API Key 会保留当前配置；也可通过 DEEPSEEK_API_KEY 环境变量配置。</p></div>
+      </form></div>
+      <div class="agent-panel backup-panel"><div><h2 class="agent-panel-title">数据备份与恢复</h2><p class="page-subtitle">备份包含任务、子任务、计时、总结、标签和 AI 规划记录；API Key 始终保留在本机，不会写入备份文件。</p></div><div class="backup-actions"><button class="btn btn-primary" id="exportBackup" type="button">导出备份</button><button class="btn" id="importBackup" type="button">恢复备份</button><input id="backupFile" type="file" accept="application/json,.json" hidden></div></div>
+    </section>
+  </main>
+</div>
+
+<div class="modal-backdrop" id="tagManagerModal" hidden>
+  <section class="modal tag-manager-modal" role="dialog" aria-modal="true" aria-labelledby="tagManagerTitle">
+    <header class="modal-header"><div><h2 class="modal-title" id="tagManagerTitle">标签历史</h2><p class="modal-subtitle">曾经使用过的标签会保留在这里，方便下次选择。</p></div><button class="icon-btn icon-btn-sm modal-close" data-close-tags aria-label="关闭">×</button></header>
+    <div class="tag-library-list" id="tagLibraryList"></div>
+    <div class="summary-empty" id="tagLibraryEmpty" hidden>还没有标签历史。</div>
+    <footer class="modal-footer"><span class="tag-manager-hint">删除历史不会移除任务上已有的标签</span><button class="btn" type="button" data-close-tags>完成</button></footer>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="taskModal" hidden>
+  <section class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <header class="modal-header"><h2 class="modal-title" id="modalTitle">新建任务</h2><button class="icon-btn icon-btn-sm modal-close" data-close aria-label="关闭">×</button></header>
+    <form id="taskForm">
+      <div class="modal-body form-grid">
+        <label class="field field-full"><span class="field-label">标题 *</span><input class="input" id="taskTitle" maxlength="200" required></label>
+        <label class="field field-full"><span class="field-label">说明</span><textarea class="textarea" id="taskDescription"></textarea></label>
+        <label class="field"><span class="field-label">状态</span><select class="select" id="taskStatus"><option value="todo">待处理</option><option value="doing">进行中</option><option value="current">当前进行（开始计时）</option><option value="done">已完成</option><option value="archived">已归档</option></select></label>
+        <label class="field"><span class="field-label">优先级</span><select class="select" id="taskPriority"><option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option><option value="urgent">紧急</option></select></label>
+        <label class="field"><span class="field-label">截止时间</span><input class="input" id="taskDue" type="datetime-local"></label>
+        <label class="field"><span class="field-label">预计用时（分钟）</span><input class="input" id="taskMinutes" type="number" min="0" step="5"></label>
+        <div class="field field-full">
+          <span class="field-label">标签</span>
+          <div class="task-tag-picker" id="taskTagPicker"></div>
+          <input class="input" id="taskTags" list="tagSuggestions" placeholder="也可输入新标签，多个用逗号分隔">
+          <span class="field-hint">点击已有标签可多选，带 ✓ 表示已选择</span>
+        </div>
+      </div>
+      <footer class="modal-footer"><button class="btn" type="button" data-close>取消</button><button class="btn btn-primary" type="submit">保存任务</button></footer>
+    </form>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="resourceModal" hidden>
+  <section class="modal resource-modal" role="dialog" aria-modal="true" aria-labelledby="resourceModalTitle">
+    <header class="modal-header"><div><h2 class="modal-title" id="resourceModalTitle">任务资料</h2><p class="modal-subtitle" id="resourceTaskTitle"></p></div><button class="icon-btn icon-btn-sm modal-close" data-close-resources aria-label="关闭">×</button></header>
+    <div class="resource-body">
+      <section class="resource-section">
+        <div class="resource-section-header"><div><h3>长笔记</h3><p>记录过程、思路、会议内容或补充说明</p></div><button class="btn btn-primary btn-sm" id="saveTaskNotes" type="button">保存笔记</button></div>
+        <textarea class="textarea resource-notes" id="resourceNotes" rows="8" placeholder="在这里记录与任务相关的详细内容…"></textarea>
+      </section>
+      <section class="resource-section">
+        <div class="resource-section-header"><div><h3>附件与链接</h3><p>单个文件最大 8MB，数据仅保存在本机</p></div><label class="btn btn-sm file-picker-button">＋ 添加文件<input id="resourceFiles" type="file" multiple hidden></label></div>
+        <div class="attachment-list" id="attachmentList"></div>
+        <div class="summary-empty" id="attachmentEmpty">还没有附件或链接。</div>
+        <form class="link-add-form" id="linkAddForm"><input class="input" id="resourceLinkName" maxlength="240" placeholder="链接名称" required><input class="input" id="resourceLinkUrl" type="url" placeholder="https://…" required><button class="btn btn-sm" type="submit">添加链接</button></form>
+      </section>
+    </div>
+    <footer class="modal-footer"><span class="resource-save-status" id="resourceSaveStatus"></span><button class="btn" type="button" data-close-resources>完成</button></footer>
+  </section>
+</div>
+<datalist id="tagSuggestions"></datalist>
+<div class="toast-region" id="toasts" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

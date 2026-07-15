@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.env
+todo.db
+todo.db-shm
+todo.db-wal
+*.sqlite
+*.sqlite3
+*.log
+build/
+dist/
+*.spec
