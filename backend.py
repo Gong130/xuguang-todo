@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
+import html
+import io
 import json
 import os
 import re
@@ -20,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 
 ROOT = Path(__file__).resolve().parent
@@ -51,16 +54,26 @@ def init_db() -> None:
     with db() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                description TEXT NOT NULL DEFAULT '',
+                color TEXT NOT NULL DEFAULT '#6366f1',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 description TEXT NOT NULL DEFAULT '',
+                solution TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'todo',
                 priority TEXT NOT NULL DEFAULT 'medium',
                 due_date TEXT,
                 tags TEXT NOT NULL DEFAULT '[]',
                 estimated_minutes INTEGER,
                 ai_notes TEXT NOT NULL DEFAULT '',
+                project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 completed_at TEXT
@@ -80,7 +93,49 @@ def init_db() -> None:
                 manual_notes TEXT NOT NULL DEFAULT '',
                 tomorrow_plan TEXT NOT NULL DEFAULT '',
                 ai_summary TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                confirmed_manual_notes TEXT NOT NULL DEFAULT '',
+                confirmed_ai_summary TEXT NOT NULL DEFAULT '',
+                confirmed_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS daily_issues (
+                id TEXT PRIMARY KEY,
+                summary_date TEXT NOT NULL,
+                content TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                severity TEXT NOT NULL DEFAULT 'medium',
+                tags TEXT NOT NULL DEFAULT '[]',
+                follow_up_at TEXT,
+                solution TEXT NOT NULL DEFAULT '',
+                ai_analysis TEXT NOT NULL DEFAULT '',
+                project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                converted_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                resolved_at TEXT,
+                created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS daily_issue_updates (
+                id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL REFERENCES daily_issues(id) ON DELETE CASCADE,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS daily_issue_attachments (
+                id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL REFERENCES daily_issues(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                mime_type TEXT NOT NULL DEFAULT '',
+                size INTEGER NOT NULL DEFAULT 0,
+                content_base64 TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS daily_issue_task_links (
+                issue_id TEXT NOT NULL REFERENCES daily_issues(id) ON DELETE CASCADE,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(issue_id,task_id)
             );
             CREATE TABLE IF NOT EXISTS tag_library (
                 name TEXT PRIMARY KEY COLLATE NOCASE,
@@ -123,6 +178,17 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
             CREATE INDEX IF NOT EXISTS idx_tasks_due_date ON tasks(due_date);
             CREATE INDEX IF NOT EXISTS idx_tasks_completed_at ON tasks(completed_at);
+            CREATE INDEX IF NOT EXISTS idx_daily_issues_status_date ON daily_issues(status,summary_date);
+            CREATE INDEX IF NOT EXISTS idx_daily_issue_updates_issue ON daily_issue_updates(issue_id,created_at);
+            CREATE INDEX IF NOT EXISTS idx_daily_issue_attachments_issue ON daily_issue_attachments(issue_id,created_at);
+            CREATE INDEX IF NOT EXISTS idx_daily_issue_task_links_task ON daily_issue_task_links(task_id);
+            DROP TRIGGER IF EXISTS reopen_daily_issue_before_task_delete;
+            CREATE TRIGGER reopen_daily_issue_before_task_delete
+            BEFORE DELETE ON tasks
+            BEGIN
+                UPDATE daily_issues SET status='open',converted_task_id=NULL,updated_at=datetime('now')
+                WHERE converted_task_id=OLD.id AND status='converted';
+            END;
             CREATE INDEX IF NOT EXISTS idx_subtasks_task ON subtasks(task_id,position);
             CREATE INDEX IF NOT EXISTS idx_time_entries_task ON time_entries(task_id,started_at);
             DROP INDEX IF EXISTS idx_one_active_timer;
@@ -130,6 +196,35 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id,created_at);
             """
         )
+        existing_issue_columns = {row["name"] for row in conn.execute("PRAGMA table_info(daily_issues)")}
+        issue_column_migrations = {
+            "severity": "TEXT NOT NULL DEFAULT 'medium'",
+            "tags": "TEXT NOT NULL DEFAULT '[]'",
+            "follow_up_at": "TEXT",
+            "solution": "TEXT NOT NULL DEFAULT ''",
+            "ai_analysis": "TEXT NOT NULL DEFAULT ''",
+            "project_id": "TEXT REFERENCES projects(id) ON DELETE SET NULL",
+            "resolved_at": "TEXT",
+        }
+        for column, declaration in issue_column_migrations.items():
+            if column not in existing_issue_columns:
+                conn.execute(f"ALTER TABLE daily_issues ADD COLUMN {column} {declaration}")
+        existing_summary_columns = {row["name"] for row in conn.execute("PRAGMA table_info(daily_summaries)")}
+        summary_column_migrations = {
+            "confirmed_manual_notes": "TEXT NOT NULL DEFAULT ''",
+            "confirmed_ai_summary": "TEXT NOT NULL DEFAULT ''",
+            "confirmed_at": "TEXT",
+        }
+        for column, declaration in summary_column_migrations.items():
+            if column not in existing_summary_columns:
+                conn.execute(f"ALTER TABLE daily_summaries ADD COLUMN {column} {declaration}")
+        existing_task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+        if "solution" not in existing_task_columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN solution TEXT NOT NULL DEFAULT ''")
+        if "project_id" not in existing_task_columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id,status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_issues_project ON daily_issues(project_id,status)")
         seeded = conn.execute("SELECT value FROM settings WHERE key='tag_library_initialized'").fetchone()
         if not seeded:
             stamp = now_iso()
@@ -174,6 +269,7 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
     if not items:
         return []
     ids = [item["id"] for item in items]
+    project_ids = list({item.get("project_id") for item in items if item.get("project_id")})
     placeholders = ",".join("?" for _ in ids)
     with db() as conn:
         sub_rows = conn.execute(
@@ -193,6 +289,9 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
             f"SELECT id,task_id,kind,name,mime_type,size,url,created_at FROM attachments "
             f"WHERE task_id IN ({placeholders}) ORDER BY created_at", ids
         ).fetchall()
+        project_rows = conn.execute(
+            f"SELECT * FROM projects WHERE id IN ({','.join('?' for _ in project_ids)})", project_ids
+        ).fetchall() if project_ids else []
     subtasks: dict[str, list[dict[str, Any]]] = {task_id: [] for task_id in ids}
     for row in sub_rows:
         subtask = dict(row)
@@ -202,6 +301,7 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
     active = {row["task_id"]: dict(row) for row in active_rows}
     notes = {row["task_id"]: row["content"] for row in note_rows}
     attachments: dict[str, list[dict[str, Any]]] = {task_id: [] for task_id in ids}
+    projects = {row["id"]: dict(row) for row in project_rows}
     for row in attachment_rows:
         attachments[row["task_id"]].append(dict(row))
     for item in items:
@@ -213,21 +313,35 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
         item["active_timer"] = active.get(item["id"])
         item["notes"] = notes.get(item["id"], "")
         item["attachments"] = attachments[item["id"]]
+        item["project"] = projects.get(item.get("project_id"))
     return items
 
 
 TASK_FIELDS = {
-    "title", "description", "status", "priority", "due_date", "tags",
-    "estimated_minutes", "ai_notes", "completed_at",
+    "title", "description", "solution", "status", "priority", "due_date", "tags",
+    "estimated_minutes", "ai_notes", "completed_at", "project_id",
 }
 VALID_STATUS = {"todo", "doing", "current", "done", "archived"}
 VALID_PRIORITY = {"low", "medium", "high", "urgent"}
+VALID_ISSUE_STATUS = {"open", "investigating", "waiting", "resolved", "converted", "archived"}
+VALID_ISSUE_SEVERITY = {"low", "medium", "high", "blocking"}
 
 
 class APIError(Exception):
     def __init__(self, status: int, message: str):
         self.status = status
         self.message = message
+
+
+def normalize_project_id(value: Any) -> str | None:
+    project_id = str(value or "").strip()
+    if not project_id:
+        return None
+    with db() as conn:
+        exists = conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+    if not exists:
+        raise APIError(400, "所选项目不存在")
+    return project_id
 
 
 def validate_task(data: dict[str, Any], partial: bool = False) -> dict[str, Any]:
@@ -238,6 +352,9 @@ def validate_task(data: dict[str, Any], partial: bool = False) -> dict[str, Any]
         clean["title"] = str(clean["title"]).strip()
         if not clean["title"]:
             raise APIError(400, "任务标题不能为空")
+    for text_field, limit in (("description", 20_000), ("solution", 50_000)):
+        if text_field in clean:
+            clean[text_field] = str(clean[text_field] or "").strip()[:limit]
     if "status" in clean and clean["status"] not in VALID_STATUS:
         raise APIError(400, "无效的任务状态")
     if "priority" in clean and clean["priority"] not in VALID_PRIORITY:
@@ -251,24 +368,27 @@ def validate_task(data: dict[str, Any], partial: bool = False) -> dict[str, Any]
             clean["estimated_minutes"] = max(0, int(clean["estimated_minutes"]))
         except (TypeError, ValueError):
             raise APIError(400, "estimated_minutes 必须是整数")
+    if "project_id" in clean:
+        clean["project_id"] = normalize_project_id(clean["project_id"])
     return clean
 
 
 def create_task_record(data: dict[str, Any]) -> dict[str, Any]:
     clean = validate_task(data)
     task_id, stamp = str(uuid.uuid4()), now_iso()
-    defaults = {"description": "", "status": "todo", "priority": "medium", "due_date": None,
-                "tags": "[]", "estimated_minutes": None, "ai_notes": "", "completed_at": None}
+    defaults = {"description": "", "solution": "", "status": "todo", "priority": "medium", "due_date": None,
+                "tags": "[]", "estimated_minutes": None, "ai_notes": "", "completed_at": None,
+                "project_id": None}
     values = {**defaults, **clean}
     if values["status"] == "done" and not values["completed_at"]:
         values["completed_at"] = stamp
     with db() as conn:
         conn.execute(
-            "INSERT INTO tasks(id,title,description,status,priority,due_date,tags,estimated_minutes,"
-            "ai_notes,created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (task_id, values["title"], values["description"], values["status"], values["priority"],
+            "INSERT INTO tasks(id,title,description,solution,status,priority,due_date,tags,estimated_minutes,"
+            "ai_notes,project_id,created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (task_id, values["title"], values["description"], values["solution"], values["status"], values["priority"],
              values["due_date"], values["tags"], values["estimated_minutes"], values["ai_notes"],
-             stamp, stamp, values["completed_at"]),
+             values["project_id"], stamp, stamp, values["completed_at"]),
         )
         row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     remember_tags(values["tags"])
@@ -493,7 +613,7 @@ def deepseek_chat(messages: list[dict[str, str]], config: dict[str, Any] | None 
 def task_context() -> str:
     with db() as conn:
         rows = conn.execute(
-            "SELECT title,status,priority,due_date,estimated_minutes,tags FROM tasks "
+            "SELECT title,description,solution,status,priority,due_date,estimated_minutes,tags FROM tasks "
             "WHERE status NOT IN ('done','archived') ORDER BY due_date IS NULL,due_date LIMIT 60"
         ).fetchall()
     tasks = []
@@ -543,10 +663,10 @@ def run_multi_agent(objective: str, config: dict[str, Any] | None = None,
     synthesis_input = json.dumps(opinions, ensure_ascii=False)
     system = (
         "你是多专家团队的总协调员。综合意见、消除冲突并检查当前任务中的重复项。返回严格 JSON，不要 markdown。"
-        "结构必须为：{summary:string,insights:string[],assumptions:string[],tasks:[{title:string,description:string,"
+        "结构必须为：{summary:string,insights:string[],assumptions:string[],tasks:[{title:string,description:string,solution:string,"
         "priority:'low'|'medium'|'high'|'urgent',due_date:string|null,estimated_minutes:number,tags:string[],"
         "subtasks:string[],acceptance_criteria:string,rationale:string}]}。"
-        "每个主任务应是清晰的成果而非空泛方向；子任务使用动词开头、可勾选，通常 2-6 项。"
+        "每个主任务应是清晰的成果而非空泛方向；solution 给出清晰、可直接执行的推荐方案；子任务使用动词开头、可勾选，通常 2-6 项。"
         "estimated_minutes 必须现实，due_date 使用带时区 ISO 8601 或 null；不要生成与现有任务同义的重复任务。"
     )
     raw = deepseek_chat([
@@ -591,15 +711,15 @@ def insert_generated_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         clean = validate_task(prepared)
         task_id, stamp = str(uuid.uuid4()), now_iso()
         values = {
-            "description": "", "status": "todo", "priority": "medium", "due_date": None,
+            "description": "", "solution": "", "status": "todo", "priority": "medium", "due_date": None,
             "tags": "[]", "estimated_minutes": None, "ai_notes": "", "completed_at": None,
             **clean,
         }
         with db() as conn:
             conn.execute(
-                "INSERT INTO tasks(id,title,description,status,priority,due_date,tags,estimated_minutes,"
-                "ai_notes,created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (task_id, values["title"], values["description"], values["status"], values["priority"],
+                "INSERT INTO tasks(id,title,description,solution,status,priority,due_date,tags,estimated_minutes,"
+                "ai_notes,created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, values["title"], values["description"], values["solution"], values["status"], values["priority"],
                  values["due_date"], values["tags"], values["estimated_minutes"], values["ai_notes"],
                  stamp, stamp, values["completed_at"]),
             )
@@ -627,15 +747,32 @@ def insert_generated_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 BACKUP_TABLES: dict[str, tuple[str, ...]] = {
-    "tasks": ("id", "title", "description", "status", "priority", "due_date", "tags", "estimated_minutes",
-              "ai_notes", "created_at", "updated_at", "completed_at"),
+    "projects": ("id", "name", "description", "color", "created_at", "updated_at"),
+    "tasks": ("id", "title", "description", "solution", "status", "priority", "due_date", "tags", "estimated_minutes",
+              "ai_notes", "project_id", "created_at", "updated_at", "completed_at"),
     "subtasks": ("id", "task_id", "title", "is_completed", "position", "created_at", "updated_at", "completed_at"),
     "time_entries": ("id", "task_id", "started_at", "ended_at", "duration_seconds"),
     "task_notes": ("task_id", "content", "updated_at"),
     "attachments": ("id", "task_id", "kind", "name", "mime_type", "size", "content_base64", "url", "created_at"),
-    "daily_summaries": ("summary_date", "manual_notes", "tomorrow_plan", "ai_summary", "updated_at"),
+    "daily_summaries": ("summary_date", "manual_notes", "tomorrow_plan", "ai_summary", "updated_at",
+                        "confirmed_manual_notes", "confirmed_ai_summary", "confirmed_at"),
+    "daily_issues": ("id", "summary_date", "content", "status", "severity", "tags", "follow_up_at",
+                     "solution", "ai_analysis", "project_id", "converted_task_id", "resolved_at", "created_at", "updated_at"),
+    "daily_issue_updates": ("id", "issue_id", "content", "created_at"),
+    "daily_issue_attachments": ("id", "issue_id", "kind", "name", "mime_type", "size",
+                                "content_base64", "url", "created_at"),
+    "daily_issue_task_links": ("issue_id", "task_id", "created_at"),
     "tag_library": ("name", "created_at", "last_used_at"),
     "ai_runs": ("id", "objective", "result", "created_at"),
+}
+
+BACKUP_DEFAULTS: dict[str, dict[str, Any]] = {
+    "tasks": {"solution": "", "project_id": None},
+    "daily_summaries": {"confirmed_manual_notes": "", "confirmed_ai_summary": "", "confirmed_at": None},
+    "daily_issues": {
+        "severity": "medium", "tags": "[]", "follow_up_at": None, "solution": "",
+        "ai_analysis": "", "project_id": None, "resolved_at": None,
+    },
 }
 
 
@@ -657,7 +794,11 @@ def restore_backup(payload: dict[str, Any]) -> dict[str, Any]:
     for table in BACKUP_TABLES:
         if not isinstance(data.get(table, []), list):
             raise APIError(400, f"备份中的 {table} 数据无效")
-    limits = {"tasks": 10000, "subtasks": 100000, "time_entries": 200000}
+    limits = {
+        "tasks": 10000, "subtasks": 100000, "time_entries": 200000, "daily_issues": 50000,
+        "daily_issue_updates": 200000, "daily_issue_attachments": 100000,
+        "daily_issue_task_links": 100000,
+    }
     for table, limit in limits.items():
         if len(data.get(table, [])) > limit:
             raise APIError(400, f"备份中的 {table} 数量超过限制")
@@ -665,18 +806,21 @@ def restore_backup(payload: dict[str, Any]) -> dict[str, Any]:
     with LOCK:
         try:
             with db() as conn:
-                for table in ("attachments", "task_notes", "time_entries", "subtasks", "tasks", "daily_summaries", "tag_library", "ai_runs"):
+                for table in ("daily_issue_attachments", "daily_issue_updates", "daily_issue_task_links",
+                              "daily_issues", "attachments", "task_notes", "time_entries", "subtasks",
+                              "tasks", "daily_summaries", "tag_library", "ai_runs", "projects"):
                     conn.execute(f"DELETE FROM {table}")
                 for table, columns in BACKUP_TABLES.items():
                     rows = data.get(table, [])
                     placeholders = ",".join("?" for _ in columns)
                     column_sql = ",".join(columns)
                     for row in rows:
-                        if not isinstance(row, dict) or any(column not in row for column in columns):
+                        defaults = BACKUP_DEFAULTS.get(table, {})
+                        if not isinstance(row, dict) or any(column not in row and column not in defaults for column in columns):
                             raise APIError(400, f"备份中的 {table} 行缺少字段")
                         conn.execute(
                             f"INSERT INTO {table}({column_sql}) VALUES({placeholders})",
-                            tuple(row[column] for column in columns),
+                            tuple(row[column] if column in row else defaults[column] for column in columns),
                         )
                 for setting in data.get("settings", []):
                     if isinstance(setting, dict) and setting.get("key") in {"base_url", "model"}:
@@ -846,8 +990,470 @@ def validate_summary_date(value: Any) -> str:
     return date
 
 
+def normalize_issue_tags(value: Any) -> str:
+    if isinstance(value, str):
+        source = re.split(r"[,，、]", value)
+    elif isinstance(value, list):
+        source = value
+    else:
+        source = []
+    tags = list(dict.fromkeys(str(tag).strip()[:40] for tag in source if str(tag).strip()))[:20]
+    return json.dumps(tags, ensure_ascii=False)
+
+
+def normalize_issue_follow_up(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise APIError(400, "跟进时间格式无效") from exc
+    return text[:40]
+
+
+def daily_issue_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    item = dict(row)
+    try:
+        item["tags"] = json.loads(item.get("tags") or "[]")
+    except json.JSONDecodeError:
+        item["tags"] = []
+    raw_analysis = str(item.get("ai_analysis") or "").strip()
+    if raw_analysis:
+        try:
+            item["ai_analysis"] = json.loads(raw_analysis)
+        except json.JSONDecodeError:
+            item["ai_analysis"] = {"summary": raw_analysis, "possible_causes": [], "suggestions": [], "missing_info": []}
+    else:
+        item["ai_analysis"] = None
+    item["is_converted"] = bool(item.get("converted_task_id"))
+    try:
+        created = datetime.fromisoformat(str(item["created_at"]))
+        now = datetime.now(created.tzinfo) if created.tzinfo else datetime.now()
+        item["age_days"] = max(0, (now.date() - created.date()).days)
+    except (ValueError, TypeError, KeyError):
+        item["age_days"] = 0
+    item["follow_up_due"] = False
+    if item.get("follow_up_at") and item.get("status") not in {"resolved", "archived"}:
+        try:
+            follow = datetime.fromisoformat(str(item["follow_up_at"]).replace("Z", "+00:00"))
+            now = datetime.now(follow.tzinfo) if follow.tzinfo else datetime.now()
+            item["follow_up_due"] = follow <= now
+        except ValueError:
+            pass
+    item["resolution_seconds"] = None
+    if item.get("resolved_at"):
+        try:
+            started = datetime.fromisoformat(str(item["created_at"]))
+            ended = datetime.fromisoformat(str(item["resolved_at"]))
+            item["resolution_seconds"] = max(0, int((ended - started).total_seconds()))
+        except (ValueError, TypeError):
+            pass
+    item.setdefault("updates", [])
+    item.setdefault("attachments", [])
+    item.setdefault("linked_tasks", [])
+    return item
+
+
+def enrich_daily_issues(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items = [daily_issue_dict(row) for row in rows]
+    if not items:
+        return []
+    ids = [item["id"] for item in items]
+    project_ids = list({item.get("project_id") for item in items if item.get("project_id")})
+    placeholders = ",".join("?" for _ in ids)
+    with db() as conn:
+        updates = conn.execute(
+            f"SELECT * FROM daily_issue_updates WHERE issue_id IN ({placeholders}) ORDER BY created_at DESC", ids
+        ).fetchall()
+        attachments = conn.execute(
+            f"SELECT id,issue_id,kind,name,mime_type,size,url,created_at FROM daily_issue_attachments "
+            f"WHERE issue_id IN ({placeholders}) ORDER BY created_at DESC", ids
+        ).fetchall()
+        links = conn.execute(
+            f"SELECT l.issue_id,l.task_id,l.created_at,t.title,t.status,t.priority FROM daily_issue_task_links l "
+            f"JOIN tasks t ON t.id=l.task_id WHERE l.issue_id IN ({placeholders}) ORDER BY l.created_at DESC", ids
+        ).fetchall()
+        project_rows = conn.execute(
+            f"SELECT * FROM projects WHERE id IN ({','.join('?' for _ in project_ids)})", project_ids
+        ).fetchall() if project_ids else []
+    by_id = {item["id"]: item for item in items}
+    projects = {row["id"]: dict(row) for row in project_rows}
+    for row in updates:
+        by_id[row["issue_id"]]["updates"].append(dict(row))
+    for row in attachments:
+        by_id[row["issue_id"]]["attachments"].append(dict(row))
+    for row in links:
+        by_id[row["issue_id"]]["linked_tasks"].append(dict(row))
+    for item in items:
+        item["project"] = projects.get(item.get("project_id"))
+    return items
+
+
+def enriched_daily_issue_by_id(issue_id: str) -> dict[str, Any]:
+    with db() as conn:
+        row = conn.execute("SELECT * FROM daily_issues WHERE id=?", (issue_id,)).fetchone()
+    if not row:
+        raise APIError(404, "问题记录不存在")
+    return enrich_daily_issues([row])[0]
+
+
+def daily_issues_data(summary_date: str) -> list[dict[str, Any]]:
+    """Return issues relevant to one day's summary, while keeping open issues accessible."""
+    summary_date = validate_summary_date(summary_date)
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM daily_issues WHERE status NOT IN ('resolved','archived') OR summary_date=? "
+            "ORDER BY summary_date DESC,created_at DESC", (summary_date,),
+        ).fetchall()
+    return enrich_daily_issues(list(rows))
+
+
+def all_daily_issues(status: str = "all") -> list[dict[str, Any]]:
+    if status != "all" and status not in VALID_ISSUE_STATUS:
+        raise APIError(400, "问题状态筛选无效")
+    where, params = ("", ()) if status == "all" else ("WHERE status=?", (status,))
+    with db() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM daily_issues {where} "
+            "ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,"
+            "CASE status WHEN 'open' THEN 0 WHEN 'investigating' THEN 1 WHEN 'waiting' THEN 2 ELSE 3 END,"
+            "summary_date DESC,created_at DESC", params,
+        ).fetchall()
+    return enrich_daily_issues(list(rows))
+
+
+def create_daily_issue(payload: dict[str, Any]) -> dict[str, Any]:
+    summary_date = validate_summary_date(payload.get("date"))
+    content = str(payload.get("content", "")).strip()[:5000]
+    if not content:
+        raise APIError(400, "请输入尚未解决的问题")
+    severity = str(payload.get("severity", "medium"))
+    if severity not in VALID_ISSUE_SEVERITY:
+        raise APIError(400, "问题等级无效")
+    tags = normalize_issue_tags(payload.get("tags", []))
+    follow_up = normalize_issue_follow_up(payload.get("follow_up_at"))
+    project_id = normalize_project_id(payload.get("project_id"))
+    issue_id, stamp = str(uuid.uuid4()), now_iso()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO daily_issues(id,summary_date,content,status,severity,tags,follow_up_at,solution,"
+            "ai_analysis,project_id,converted_task_id,resolved_at,created_at,updated_at) "
+            "VALUES(?,?,?,'open',?,?,?,'','',?,NULL,NULL,?,?)",
+            (issue_id, summary_date, content, severity, tags, follow_up, project_id, stamp, stamp),
+        )
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def update_daily_issue(issue_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    with db() as conn:
+        current = conn.execute("SELECT * FROM daily_issues WHERE id=?", (issue_id,)).fetchone()
+        if not current:
+            raise APIError(404, "问题记录不存在")
+        changes: dict[str, Any] = {}
+        if "content" in payload:
+            content = str(payload["content"]).strip()[:5000]
+            if not content:
+                raise APIError(400, "问题内容不能为空")
+            changes["content"] = content
+        if "severity" in payload:
+            severity = str(payload["severity"])
+            if severity not in VALID_ISSUE_SEVERITY:
+                raise APIError(400, "问题等级无效")
+            changes["severity"] = severity
+        if "project_id" in payload:
+            changes["project_id"] = normalize_project_id(payload["project_id"])
+        if "status" in payload:
+            status = str(payload["status"])
+            if status not in VALID_ISSUE_STATUS or status == "converted":
+                raise APIError(400, "问题状态无效")
+            changes["status"] = status
+            if status == "resolved" and current["status"] != "resolved":
+                changes["resolved_at"] = now_iso()
+            elif status != "resolved":
+                changes["resolved_at"] = None
+        if "tags" in payload:
+            changes["tags"] = normalize_issue_tags(payload["tags"])
+        if "follow_up_at" in payload:
+            changes["follow_up_at"] = normalize_issue_follow_up(payload["follow_up_at"])
+        if "solution" in payload:
+            changes["solution"] = str(payload["solution"]).strip()[:10_000]
+        if not changes:
+            return enriched_daily_issue_by_id(issue_id)
+        changes["updated_at"] = now_iso()
+        conn.execute(
+            "UPDATE daily_issues SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
+            (*changes.values(), issue_id),
+        )
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def delete_daily_issue(issue_id: str) -> dict[str, Any]:
+    with db() as conn:
+        cur = conn.execute("DELETE FROM daily_issues WHERE id=?", (issue_id,))
+    if not cur.rowcount:
+        raise APIError(404, "问题记录不存在")
+    return {"ok": True}
+
+
+def add_daily_issue_update(issue_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    content = str(payload.get("content", "")).strip()[:5000]
+    if not content:
+        raise APIError(400, "请输入处理进展")
+    stamp, update_id = now_iso(), str(uuid.uuid4())
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=?", (issue_id,)).fetchone():
+            raise APIError(404, "问题记录不存在")
+        conn.execute("INSERT INTO daily_issue_updates(id,issue_id,content,created_at) VALUES(?,?,?,?)",
+                     (update_id, issue_id, content, stamp))
+        conn.execute("UPDATE daily_issues SET updated_at=? WHERE id=?", (stamp, issue_id))
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def delete_daily_issue_update(update_id: str) -> dict[str, Any]:
+    with db() as conn:
+        row = conn.execute("SELECT issue_id FROM daily_issue_updates WHERE id=?", (update_id,)).fetchone()
+        if not row:
+            raise APIError(404, "进展记录不存在")
+        conn.execute("DELETE FROM daily_issue_updates WHERE id=?", (update_id,))
+        issue_id = row["issue_id"]
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def create_daily_issue_attachment(issue_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    kind = str(payload.get("kind", "file")).strip()
+    if kind not in {"file", "link"}:
+        raise APIError(400, "附件类型无效")
+    name = str(payload.get("name", "")).strip()[:240]
+    if not name:
+        raise APIError(400, "附件名称不能为空")
+    mime_type, size, content_base64, url = "", 0, "", ""
+    if kind == "file":
+        content_base64 = str(payload.get("data_base64", "")).strip()
+        if "," in content_base64 and content_base64.startswith("data:"):
+            content_base64 = content_base64.split(",", 1)[1]
+        try:
+            content = base64.b64decode(content_base64, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise APIError(400, "附件内容不是有效的 Base64") from exc
+        if not content:
+            raise APIError(400, "附件内容为空")
+        if len(content) > 8_000_000:
+            raise APIError(413, "单个附件不能超过 8MB")
+        size = len(content)
+        mime_type = str(payload.get("mime_type", "application/octet-stream")).strip()[:120]
+        if not re.fullmatch(r"[\w.+-]+/[\w.+-]+", mime_type):
+            mime_type = "application/octet-stream"
+    else:
+        url = str(payload.get("url", "")).strip()[:4000]
+        if urlparse(url).scheme.lower() not in {"http", "https"}:
+            raise APIError(400, "链接必须以 http:// 或 https:// 开头")
+    attachment_id, stamp = str(uuid.uuid4()), now_iso()
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=?", (issue_id,)).fetchone():
+            raise APIError(404, "问题记录不存在")
+        conn.execute(
+            "INSERT INTO daily_issue_attachments(id,issue_id,kind,name,mime_type,size,content_base64,url,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (attachment_id, issue_id, kind, name, mime_type, size, content_base64, url, stamp),
+        )
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def daily_issue_attachment_content(attachment_id: str) -> tuple[bytes, str]:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT kind,mime_type,content_base64 FROM daily_issue_attachments WHERE id=?", (attachment_id,)
+        ).fetchone()
+    if not row:
+        raise APIError(404, "附件不存在")
+    if row["kind"] != "file":
+        raise APIError(400, "链接附件没有本地文件内容")
+    try:
+        return base64.b64decode(row["content_base64"], validate=True), row["mime_type"] or "application/octet-stream"
+    except ValueError as exc:
+        raise APIError(500, "附件内容已损坏") from exc
+
+
+def delete_daily_issue_attachment(attachment_id: str) -> dict[str, Any]:
+    with db() as conn:
+        row = conn.execute("SELECT issue_id FROM daily_issue_attachments WHERE id=?", (attachment_id,)).fetchone()
+        if not row:
+            raise APIError(404, "附件不存在")
+        conn.execute("DELETE FROM daily_issue_attachments WHERE id=?", (attachment_id,))
+        issue_id = row["issue_id"]
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def link_daily_issue_task(issue_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    task_id = str(payload.get("task_id", "")).strip()
+    if not task_id:
+        raise APIError(400, "请选择关联任务")
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=?", (issue_id,)).fetchone():
+            raise APIError(404, "问题记录不存在")
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+            raise APIError(404, "关联任务不存在")
+        conn.execute("INSERT OR IGNORE INTO daily_issue_task_links(issue_id,task_id,created_at) VALUES(?,?,?)",
+                     (issue_id, task_id, now_iso()))
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def unlink_daily_issue_task(issue_id: str, task_id: str) -> dict[str, Any]:
+    with db() as conn:
+        conn.execute("DELETE FROM daily_issue_task_links WHERE issue_id=? AND task_id=?", (issue_id, task_id))
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def analyze_daily_issue(issue_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    issue = enriched_daily_issue_by_id(issue_id)
+    raw = deepseek_chat([
+        {"role": "system", "content": (
+            "你是问题分析助手，只提供分析，不创建任务。返回严格 JSON，不要 markdown，结构为："
+            "{summary:string,possible_causes:string[],suggestions:string[],missing_info:string[]}。"
+            "基于已有事实分析根因和可选处理方向，明确不确定性，不虚构。"
+        )},
+        {"role": "user", "content": json.dumps({
+            "problem": issue["content"], "severity": issue["severity"], "tags": issue["tags"],
+            "progress": [entry["content"] for entry in issue["updates"]],
+            "solution_so_far": issue["solution"],
+            "linked_tasks": [task["title"] for task in issue["linked_tasks"]],
+        }, ensure_ascii=False)},
+    ], payload.get("config"), temperature=0.25).strip()
+    cleaned = raw
+    if cleaned.startswith("```"):
+        try:
+            cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0]
+        except IndexError:
+            cleaned = raw
+    try:
+        analysis = json.loads(cleaned)
+        if not isinstance(analysis, dict):
+            raise ValueError("invalid analysis")
+    except (json.JSONDecodeError, ValueError):
+        analysis = {"summary": raw, "possible_causes": [], "suggestions": [], "missing_info": []}
+    def analysis_list(name: str) -> list[str]:
+        value = analysis.get(name, [])
+        if not isinstance(value, list):
+            return []
+        return [str(x).strip()[:500] for x in value if str(x).strip()][:10]
+    normalized = {
+        "summary": str(analysis.get("summary", "")).strip()[:5000],
+        "possible_causes": analysis_list("possible_causes"),
+        "suggestions": analysis_list("suggestions"),
+        "missing_info": analysis_list("missing_info"),
+    }
+    with db() as conn:
+        conn.execute("UPDATE daily_issues SET ai_analysis=?,updated_at=? WHERE id=?",
+                     (json.dumps(normalized, ensure_ascii=False), now_iso(), issue_id))
+    return enriched_daily_issue_by_id(issue_id)
+
+
+def convert_daily_issue_to_task(issue_id: str) -> dict[str, Any]:
+    """Create a task only after an explicit conversion request from the user."""
+    with LOCK:
+        with db() as conn:
+            issue = conn.execute("SELECT * FROM daily_issues WHERE id=?", (issue_id,)).fetchone()
+            if not issue:
+                raise APIError(404, "问题记录不存在")
+            existing_id = issue["converted_task_id"]
+            existing = conn.execute("SELECT * FROM tasks WHERE id=?", (existing_id,)).fetchone() if existing_id else None
+        if existing:
+            return {"issue": enriched_daily_issue_by_id(issue_id), "task": enrich_tasks([existing])[0], "created": False}
+        content = str(issue["content"]).strip()
+        first_line = next((line.strip() for line in content.splitlines() if line.strip()), content)
+        try:
+            issue_tags = json.loads(issue["tags"] or "[]")
+        except json.JSONDecodeError:
+            issue_tags = []
+        priority = {"blocking": "urgent", "high": "high", "medium": "medium", "low": "low"}.get(issue["severity"], "medium")
+        task = create_task_record({
+            "title": first_line[:200],
+            "description": f"来源：{issue['summary_date']} 的问题记录\n\n{content}",
+            "status": "todo", "priority": priority,
+            "project_id": issue["project_id"],
+            "tags": list(dict.fromkeys([*issue_tags, "待解决问题"])),
+        })
+        stamp = now_iso()
+        with db() as conn:
+            conn.execute(
+                "UPDATE daily_issues SET status='converted',converted_task_id=?,updated_at=? WHERE id=?",
+                (task["id"], stamp, issue_id),
+            )
+            conn.execute("INSERT OR IGNORE INTO daily_issue_task_links(issue_id,task_id,created_at) VALUES(?,?,?)",
+                         (issue_id, task["id"], stamp))
+    return {"issue": enriched_daily_issue_by_id(issue_id), "task": task, "created": True}
+
+
+def batch_daily_issues(payload: dict[str, Any]) -> dict[str, Any]:
+    ids = list(dict.fromkeys(str(value) for value in payload.get("ids", []) if str(value)))[:500]
+    if not ids:
+        raise APIError(400, "请先选择问题记录")
+    action = str(payload.get("action", "update"))
+    if action == "delete":
+        placeholders = ",".join("?" for _ in ids)
+        with db() as conn:
+            cur = conn.execute(f"DELETE FROM daily_issues WHERE id IN ({placeholders})", ids)
+        return {"deleted": cur.rowcount, "updated": 0, "converted": 0, "tasks": []}
+    if action == "convert":
+        tasks = []
+        for issue_id in ids:
+            result = convert_daily_issue_to_task(issue_id)
+            if result["created"]:
+                tasks.append(result["task"])
+        return {"deleted": 0, "updated": 0, "converted": len(tasks), "tasks": tasks}
+    if action != "update":
+        raise APIError(400, "批量操作无效")
+    changes = payload.get("changes") if isinstance(payload.get("changes"), dict) else {}
+    updated = 0
+    for issue_id in ids:
+        patch: dict[str, Any] = {}
+        for key in ("status", "severity", "follow_up_at"):
+            if key in changes and changes[key] not in (None, ""):
+                patch[key] = changes[key]
+        if changes.get("add_tag"):
+            issue = enriched_daily_issue_by_id(issue_id)
+            patch["tags"] = [*issue["tags"], str(changes["add_tag"])]
+        if patch:
+            update_daily_issue(issue_id, patch)
+            updated += 1
+    return {"deleted": 0, "updated": updated, "converted": 0, "tasks": []}
+
+
+def structured_daily_summary(value: Any) -> dict[str, Any]:
+    """Normalize stored AI output while remaining compatible with older plain-text summaries."""
+    raw = str(value or "").strip()
+    if not raw:
+        return {"outline": [], "details": ""}
+    cleaned = raw
+    if cleaned.startswith("```"):
+        try:
+            cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0]
+        except IndexError:
+            cleaned = raw
+    try:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, TypeError):
+        # Older releases stored three-section prose. Keep only the factual today section.
+        today_text = re.sub(r"^今日成果\s*[：:]\s*", "", raw).strip()
+        cut_positions = [position for marker in ("\n做得好的", "\n明日建议", "\n明天")
+                         if (position := today_text.find(marker)) >= 0]
+        if cut_positions:
+            today_text = today_text[:min(cut_positions)].strip()
+        outline = [part.strip() for part in re.split(r"[。；\n]+", today_text) if part.strip()][:5]
+        return {"outline": outline, "details": today_text}
+    if not isinstance(parsed, dict):
+        return {"outline": [], "details": raw}
+    outline_source = parsed.get("outline", [])
+    outline = []
+    if isinstance(outline_source, list):
+        outline = [str(item).strip()[:240] for item in outline_source if str(item).strip()][:8]
+    details = str(parsed.get("details", "")).strip()[:20_000]
+    return {"outline": outline, "details": details}
+
+
 def daily_summary_data(summary_date: str) -> dict[str, Any]:
-    """Return completed tasks and the saved reflection for one local calendar day."""
+    """Return completed tasks/subtasks and the saved reflection for one local calendar day."""
     summary_date = validate_summary_date(summary_date)
     with db() as conn:
         tasks = conn.execute(
@@ -855,50 +1461,130 @@ def daily_summary_data(summary_date: str) -> dict[str, Any]:
             "ORDER BY completed_at DESC",
             (summary_date,),
         ).fetchall()
+        subtasks = conn.execute(
+            "SELECT s.*,t.title AS parent_task_title,t.priority AS parent_priority,"
+            "t.tags AS parent_tags,t.project_id,p.name AS project_name,p.color AS project_color "
+            "FROM subtasks s JOIN tasks t ON t.id=s.task_id "
+            "LEFT JOIN projects p ON p.id=t.project_id "
+            "WHERE s.is_completed=1 AND substr(s.completed_at,1,10)=? "
+            "ORDER BY s.completed_at DESC",
+            (summary_date,),
+        ).fetchall()
         saved = conn.execute(
             "SELECT * FROM daily_summaries WHERE summary_date=?", (summary_date,)
         ).fetchone()
     items = [task_dict(row) for row in tasks]
+    subtask_items = []
+    for row in subtasks:
+        item = dict(row)
+        item["is_completed"] = bool(item["is_completed"])
+        try:
+            item["parent_tags"] = json.loads(item.get("parent_tags") or "[]")
+        except json.JSONDecodeError:
+            item["parent_tags"] = []
+        item["project"] = ({"id": item.get("project_id"), "name": item.get("project_name"),
+                            "color": item.get("project_color")}
+                           if item.get("project_id") and item.get("project_name") else None)
+        subtask_items.append(item)
     estimated = sum(int(item.get("estimated_minutes") or 0) for item in items)
     priorities = {name: sum(1 for item in items if item["priority"] == name)
                   for name in ("urgent", "high", "medium", "low")}
+    high_priority_subtasks = sum(
+        1 for item in subtask_items if item.get("parent_priority") in {"urgent", "high"}
+    )
+    ai_summary = saved["ai_summary"] if saved else ""
+    structured = structured_daily_summary(ai_summary)
     return {
         "date": summary_date,
         "tasks": items,
+        "subtasks": subtask_items,
         "stats": {
             "completed_count": len(items),
+            "completed_task_count": len(items),
+            "completed_subtask_count": len(subtask_items),
+            "completed_item_count": len(items) + len(subtask_items),
             "estimated_minutes": estimated,
-            "high_priority_count": priorities["urgent"] + priorities["high"],
+            "high_priority_count": priorities["urgent"] + priorities["high"] + high_priority_subtasks,
             "priorities": priorities,
         },
         "manual_notes": saved["manual_notes"] if saved else "",
-        "tomorrow_plan": saved["tomorrow_plan"] if saved else "",
-        "ai_summary": saved["ai_summary"] if saved else "",
+        "issues": daily_issues_data(summary_date),
+        "ai_summary": ai_summary,
+        "ai_outline": structured["outline"],
+        "ai_details": structured["details"],
         "updated_at": saved["updated_at"] if saved else None,
+        "confirmed_at": saved["confirmed_at"] if saved else None,
+        "has_unconfirmed_changes": bool(saved and saved["confirmed_at"] and (
+            saved["manual_notes"] != saved["confirmed_manual_notes"] or
+            saved["ai_summary"] != saved["confirmed_ai_summary"]
+        )),
     }
+
+
+def confirmed_daily_summaries(month: str) -> list[dict[str, Any]]:
+    """Return calendar records explicitly confirmed for one YYYY-MM month."""
+    try:
+        parsed = datetime.strptime(str(month), "%Y-%m")
+    except ValueError as exc:
+        raise APIError(400, "月份格式必须为 YYYY-MM") from exc
+    normalized = parsed.strftime("%Y-%m")
+    if normalized != str(month):
+        raise APIError(400, "月份格式必须为 YYYY-MM")
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM daily_summaries WHERE substr(summary_date,1,7)=? "
+            "AND confirmed_at IS NOT NULL ORDER BY summary_date",
+            (normalized,),
+        ).fetchall()
+    records = []
+    for row in rows:
+        structured = structured_daily_summary(row["confirmed_ai_summary"])
+        records.append({
+            "date": row["summary_date"],
+            "manual_notes": row["confirmed_manual_notes"],
+            "ai_outline": structured["outline"],
+            "ai_details": structured["details"],
+            "updated_at": row["updated_at"],
+            "confirmed_at": row["confirmed_at"],
+        })
+    return records
 
 
 def save_daily_summary(data: dict[str, Any]) -> dict[str, Any]:
     summary_date = validate_summary_date(data.get("date"))
     current = daily_summary_data(summary_date)
     notes = str(data.get("manual_notes", current["manual_notes"]))[:10_000].strip()
-    tomorrow = str(data.get("tomorrow_plan", current["tomorrow_plan"]))[:10_000].strip()
     ai_summary = current["ai_summary"]
     if data.get("generate_ai"):
-        if not current["tasks"]:
-            raise APIError(400, "当天还没有已完成任务，暂时无法生成总结")
+        today_issues = [issue["content"] for issue in current["issues"]
+                        if issue["summary_date"] == summary_date and issue["status"] in {"open", "investigating", "waiting"}]
+        if not current["tasks"] and not current["subtasks"] and not notes and not today_issues:
+            raise APIError(400, "当天还没有已完成任务或子任务、补充记录或问题记录，暂时无法生成总结")
         task_snapshot = [{
             "title": task["title"], "description": task["description"],
             "priority": task["priority"], "tags": task["tags"],
             "estimated_minutes": task["estimated_minutes"],
         } for task in current["tasks"]]
+        subtask_snapshot = [{
+            "title": subtask["title"],
+            "parent_task": subtask["parent_task_title"],
+            "parent_priority": subtask["parent_priority"],
+            "parent_tags": subtask["parent_tags"],
+            "project": subtask["project"]["name"] if subtask.get("project") else None,
+            "completed_at": subtask["completed_at"],
+        } for subtask in current["subtasks"]]
         ai_summary = deepseek_chat([
             {
                 "role": "system",
                 "content": (
-                    "你是简洁、务实的每日复盘助手。根据完成任务和用户笔记写中文总结。"
-                    "用三段纯文本，分别以“今日成果：”“做得好的：”“明日建议：”开头；"
-                    "只依据已提供的信息，不夸大，不使用 Markdown 标题，总长度 180-350 字。"
+                    "你是严谨、务实的今日工作总结助手。只总结指定日期当天已经完成的内容，"
+                    "已完成的主任务和子任务都属于当天成果，子任务需结合所属主任务准确表述。"
+                    "不要评价表现好坏，不写改进建议，不写明日计划，也不要扩展到其他日期。"
+                    "返回严格 JSON，不要 Markdown，结构必须为："
+                    "{outline:string[],details:string}。outline 用 3-7 条简短要点概括今日完成成果；"
+                    "details 用 3-6 个自然段详细说明今日具体完成了什么、产出了什么、涉及哪些重点，"
+                    "可以客观写入今日遇到但尚未解决的问题，但不要把问题自动转成任务；"
+                    "信息不足时如实简写，不得虚构。详细内容总长度 300-700 字。"
                 ),
             },
             {
@@ -906,20 +1592,44 @@ def save_daily_summary(data: dict[str, Any]) -> dict[str, Any]:
                 "content": json.dumps({
                     "date": summary_date,
                     "completed_tasks": task_snapshot,
-                    "my_notes": notes,
-                    "tomorrow_plan": tomorrow,
+                    "completed_subtasks": subtask_snapshot,
+                    "today_notes": notes,
+                    "unresolved_issues": today_issues,
                 }, ensure_ascii=False),
             },
         ], data.get("config"), temperature=0.35).strip()
+        structured = structured_daily_summary(ai_summary)
+        if not structured["outline"]:
+            completed_titles = ([task["title"] for task in current["tasks"]] +
+                                [subtask["title"] for subtask in current["subtasks"]])
+            structured["outline"] = completed_titles[:7]
+        if not structured["details"]:
+            structured["details"] = "；".join(
+                [task["title"] for task in current["tasks"]] +
+                [f"{subtask['parent_task_title']}：{subtask['title']}" for subtask in current["subtasks"]]
+            )
+        ai_summary = json.dumps(structured, ensure_ascii=False)
     stamp = now_iso()
+    confirm = bool(data.get("confirm"))
     with db() as conn:
-        conn.execute(
-            "INSERT INTO daily_summaries(summary_date,manual_notes,tomorrow_plan,ai_summary,updated_at) "
-            "VALUES(?,?,?,?,?) ON CONFLICT(summary_date) DO UPDATE SET "
-            "manual_notes=excluded.manual_notes,tomorrow_plan=excluded.tomorrow_plan,"
-            "ai_summary=excluded.ai_summary,updated_at=excluded.updated_at",
-            (summary_date, notes, tomorrow, ai_summary, stamp),
-        )
+        if confirm:
+            conn.execute(
+                "INSERT INTO daily_summaries(summary_date,manual_notes,tomorrow_plan,ai_summary,updated_at,"
+                "confirmed_manual_notes,confirmed_ai_summary,confirmed_at) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(summary_date) DO UPDATE SET manual_notes=excluded.manual_notes,"
+                "tomorrow_plan=excluded.tomorrow_plan,ai_summary=excluded.ai_summary,updated_at=excluded.updated_at,"
+                "confirmed_manual_notes=excluded.confirmed_manual_notes,"
+                "confirmed_ai_summary=excluded.confirmed_ai_summary,confirmed_at=excluded.confirmed_at",
+                (summary_date, notes, "", ai_summary, stamp, notes, ai_summary, stamp),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO daily_summaries(summary_date,manual_notes,tomorrow_plan,ai_summary,updated_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(summary_date) DO UPDATE SET "
+                "manual_notes=excluded.manual_notes,tomorrow_plan=excluded.tomorrow_plan,"
+                "ai_summary=excluded.ai_summary,updated_at=excluded.updated_at",
+                (summary_date, notes, "", ai_summary, stamp),
+            )
     return daily_summary_data(summary_date)
 
 
@@ -959,23 +1669,27 @@ def update_subtask(subtask_id: str, data: dict[str, Any]) -> dict[str, Any]:
         if not title:
             raise APIError(400, "子任务标题不能为空")
         allowed["title"] = title[:300]
-    if "is_completed" in data:
-        completed = bool(data["is_completed"])
-        allowed["is_completed"] = int(completed)
-        allowed["completed_at"] = now_iso() if completed else None
+    requested_completed = bool(data["is_completed"]) if "is_completed" in data else None
     if "position" in data:
         try:
             allowed["position"] = max(0, int(data["position"]))
         except (TypeError, ValueError) as exc:
             raise APIError(400, "position 必须是整数") from exc
-    if not allowed:
+    if not allowed and requested_completed is None:
         raise APIError(400, "没有可更新字段")
-    allowed["updated_at"] = now_iso()
-    assignments = ",".join(f"{key}=?" for key in allowed)
     with db() as conn:
-        row = conn.execute("SELECT task_id FROM subtasks WHERE id=?", (subtask_id,)).fetchone()
+        row = conn.execute(
+            "SELECT task_id,is_completed,completed_at FROM subtasks WHERE id=?", (subtask_id,)
+        ).fetchone()
         if not row:
             raise APIError(404, "子任务不存在")
+        if requested_completed is not None:
+            allowed["is_completed"] = int(requested_completed)
+            allowed["completed_at"] = (
+                (row["completed_at"] or now_iso()) if requested_completed else None
+            )
+        allowed["updated_at"] = now_iso()
+        assignments = ",".join(f"{key}=?" for key in allowed)
         conn.execute(f"UPDATE subtasks SET {assignments} WHERE id=?", (*allowed.values(), subtask_id))
         task_id = row["task_id"]
     return enriched_task_by_id(task_id)
@@ -1012,6 +1726,104 @@ def active_timer_data() -> dict[str, Any] | None:
     return timers[0] if timers else None
 
 
+def _paused_timer_task_ids(conn: sqlite3.Connection) -> list[str]:
+    row = conn.execute("SELECT value FROM settings WHERE key='paused_timer_task_ids'").fetchone()
+    if not row:
+        return []
+    try:
+        values = json.loads(row["value"])
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(values, list):
+        return []
+    return list(dict.fromkeys(str(value) for value in values if str(value).strip()))[:500]
+
+
+def _save_paused_timer_task_ids(conn: sqlite3.Connection, task_ids: list[str]) -> None:
+    value = json.dumps(list(dict.fromkeys(task_ids))[:500], ensure_ascii=False)
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES('paused_timer_task_ids',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (value,),
+    )
+
+
+def timer_state_data() -> dict[str, Any]:
+    timers = active_timers_data()
+    with db() as conn:
+        paused_ids = _paused_timer_task_ids(conn)
+        if paused_ids:
+            placeholders = ",".join("?" for _ in paused_ids)
+            rows = conn.execute(
+                f"SELECT id,title,status FROM tasks WHERE id IN ({placeholders})", paused_ids
+            ).fetchall()
+            by_id = {row["id"]: dict(row) for row in rows}
+            paused_tasks = [by_id[task_id] for task_id in paused_ids if task_id in by_id]
+        else:
+            paused_tasks = []
+    return {
+        "timers": timers,
+        "timer": timers[0] if timers else None,
+        "paused_task_ids": [task["id"] for task in paused_tasks],
+        "paused_tasks": paused_tasks,
+        "can_resume": bool(paused_tasks),
+    }
+
+
+def pause_all_timers() -> dict[str, Any]:
+    stamp = now_iso()
+    paused_now: list[str] = []
+    with LOCK:
+        with db() as conn:
+            active_rows = conn.execute(
+                "SELECT id,task_id,started_at FROM time_entries WHERE ended_at IS NULL ORDER BY started_at"
+            ).fetchall()
+            paused_ids = _paused_timer_task_ids(conn)
+            for active in active_rows:
+                duration = max(1, int((datetime.fromisoformat(stamp) -
+                                       datetime.fromisoformat(active["started_at"])).total_seconds()))
+                conn.execute(
+                    "UPDATE time_entries SET ended_at=?,duration_seconds=? WHERE id=?",
+                    (stamp, duration, active["id"]),
+                )
+                conn.execute(
+                    "UPDATE tasks SET status='doing',completed_at=NULL,updated_at=? WHERE id=?",
+                    (stamp, active["task_id"]),
+                )
+                paused_now.append(active["task_id"])
+            if paused_now:
+                _save_paused_timer_task_ids(conn, [*paused_ids, *paused_now])
+    return {**timer_state_data(), "paused_count": len(paused_now)}
+
+
+def resume_all_timers() -> dict[str, Any]:
+    stamp = now_iso()
+    resumed = 0
+    with LOCK:
+        with db() as conn:
+            paused_ids = _paused_timer_task_ids(conn)
+            for task_id in paused_ids:
+                task = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not task or task["status"] in {"done", "archived"}:
+                    continue
+                active = conn.execute(
+                    "SELECT 1 FROM time_entries WHERE task_id=? AND ended_at IS NULL", (task_id,)
+                ).fetchone()
+                if not active:
+                    conn.execute(
+                        "INSERT INTO time_entries(id,task_id,started_at,ended_at,duration_seconds) "
+                        "VALUES(?,?,?,NULL,0)",
+                        (str(uuid.uuid4()), task_id, stamp),
+                    )
+                    resumed += 1
+                conn.execute(
+                    "UPDATE tasks SET status='current',completed_at=NULL,updated_at=? WHERE id=?",
+                    (stamp, task_id),
+                )
+            _save_paused_timer_task_ids(conn, [])
+    return {**timer_state_data(), "resumed_count": resumed}
+
+
 def start_task_timer(task_id: str) -> dict[str, Any]:
     stamp = now_iso()
     with LOCK:
@@ -1038,6 +1850,9 @@ def start_task_timer(task_id: str) -> dict[str, Any]:
                 "UPDATE tasks SET status='current',completed_at=NULL,updated_at=? WHERE id=?",
                 (stamp, task_id),
             )
+            paused_ids = _paused_timer_task_ids(conn)
+            if task_id in paused_ids:
+                _save_paused_timer_task_ids(conn, [value for value in paused_ids if value != task_id])
     return {"timer": active_timer_data(), "task": enriched_task_by_id(task_id)}
 
 
@@ -1063,6 +1878,253 @@ def stop_task_timer(task_id: str) -> dict[str, Any]:
     return {"timer": None, "task": enriched_task_by_id(task_id)}
 
 
+def project_list_data() -> list[dict[str, Any]]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT p.*,"
+            "(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id) AS task_count,"
+            "(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.status='done') AS done_count,"
+            "(SELECT COUNT(*) FROM daily_issues i WHERE i.project_id=p.id) AS issue_count,"
+            "(SELECT COUNT(*) FROM daily_issues i WHERE i.project_id=p.id AND i.status NOT IN ('resolved','archived','converted')) AS open_issue_count,"
+            "(SELECT COUNT(*) FROM attachments a JOIN tasks t ON t.id=a.task_id WHERE t.project_id=p.id) + "
+            "(SELECT COUNT(*) FROM daily_issue_attachments a JOIN daily_issues i ON i.id=a.issue_id WHERE i.project_id=p.id) AS attachment_count "
+            "FROM projects p ORDER BY p.updated_at DESC,p.name"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def save_project(payload: dict[str, Any], project_id: str | None = None) -> dict[str, Any]:
+    name = str(payload.get("name", "")).strip()[:120]
+    if not name:
+        raise APIError(400, "项目名称不能为空")
+    description = str(payload.get("description", "")).strip()[:2000]
+    color = str(payload.get("color", "#6366f1")).strip().lower()
+    if not re.fullmatch(r"#[0-9a-f]{6}", color):
+        raise APIError(400, "项目颜色格式无效")
+    stamp = now_iso()
+    try:
+        with db() as conn:
+            if project_id:
+                cur = conn.execute(
+                    "UPDATE projects SET name=?,description=?,color=?,updated_at=? WHERE id=?",
+                    (name, description, color, stamp, project_id),
+                )
+                if not cur.rowcount:
+                    raise APIError(404, "项目不存在")
+            else:
+                project_id = str(uuid.uuid4())
+                conn.execute(
+                    "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                    (project_id, name, description, color, stamp, stamp),
+                )
+    except sqlite3.IntegrityError as exc:
+        raise APIError(409, "已经存在同名项目") from exc
+    return next(project for project in project_list_data() if project["id"] == project_id)
+
+
+def delete_project(project_id: str) -> dict[str, Any]:
+    with db() as conn:
+        cur = conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
+    if not cur.rowcount:
+        raise APIError(404, "项目不存在")
+    return {"ok": True}
+
+
+def export_report_data(project_id: str | None = None) -> dict[str, Any]:
+    project = None
+    where, args = "", []
+    if project_id:
+        with db() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        if not row:
+            raise APIError(404, "项目不存在")
+        project = dict(row)
+        where, args = "WHERE t.project_id=?", [project_id]
+    with db() as conn:
+        tasks = [dict(row) for row in conn.execute(
+            f"SELECT t.*,p.name AS project_name FROM tasks t LEFT JOIN projects p ON p.id=t.project_id {where} "
+            "ORDER BY CASE t.status WHEN 'current' THEN 0 WHEN 'doing' THEN 1 WHEN 'todo' THEN 2 WHEN 'archived' THEN 3 ELSE 4 END,"
+            "CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,t.due_date IS NULL,t.due_date,t.created_at",
+            args,
+        )]
+        issue_where = "WHERE i.project_id=?" if project_id else ""
+        issues = [dict(row) for row in conn.execute(
+            f"SELECT i.*,p.name AS project_name FROM daily_issues i LEFT JOIN projects p ON p.id=i.project_id {issue_where} "
+            "ORDER BY i.summary_date DESC,i.created_at DESC",
+            args,
+        )]
+        if project_id:
+            summaries = [dict(row) for row in conn.execute(
+                "SELECT s.* FROM daily_summaries s WHERE s.confirmed_at IS NOT NULL AND ("
+                "EXISTS(SELECT 1 FROM tasks t WHERE t.project_id=? AND substr(t.completed_at,1,10)=s.summary_date) OR "
+                "EXISTS(SELECT 1 FROM subtasks st JOIN tasks pt ON pt.id=st.task_id "
+                "WHERE pt.project_id=? AND st.is_completed=1 AND substr(st.completed_at,1,10)=s.summary_date)) "
+                "ORDER BY s.summary_date DESC",
+                (project_id, project_id),
+            )]
+        else:
+            summaries = [dict(row) for row in conn.execute(
+                "SELECT * FROM daily_summaries WHERE confirmed_at IS NOT NULL ORDER BY summary_date DESC"
+            )]
+    for task in tasks:
+        try:
+            task["tags"] = json.loads(task.get("tags") or "[]")
+        except json.JSONDecodeError:
+            task["tags"] = []
+    for issue in issues:
+        try:
+            issue["tags"] = json.loads(issue.get("tags") or "[]")
+        except json.JSONDecodeError:
+            issue["tags"] = []
+    for summary in summaries:
+        structured = structured_daily_summary(summary.get("confirmed_ai_summary") or "")
+        summary["outline"], summary["details"] = structured["outline"], structured["details"]
+    return {"project": project, "tasks": tasks, "issues": issues, "summaries": summaries, "exported_at": now_iso()}
+
+
+def markdown_report(data: dict[str, Any]) -> bytes:
+    scope = data["project"]["name"] if data["project"] else "全部数据"
+    lines = [f"# 序光待办 - {scope}", "", f"导出时间：{data['exported_at']}", "",
+             f"任务 {len(data['tasks'])} 项 · 问题 {len(data['issues'])} 条 · 已确认总结 {len(data['summaries'])} 篇", ""]
+    lines += ["## 任务", ""]
+    for task in data["tasks"]:
+        tags = " ".join(f"#{tag}" for tag in task["tags"])
+        meta = " · ".join(part for part in [task.get("project_name") or "未分组", task["status"], task["priority"],
+                                              task.get("due_date") or "无截止时间", tags] if part)
+        lines += [f"### {task['title']}", "", meta, "", task.get("description") or "无说明", ""]
+        if task.get("solution"):
+            lines += ["**解决方案**", "", task["solution"], ""]
+    lines += ["## 问题记录", ""]
+    for issue in data["issues"]:
+        lines += [f"### {issue['content'].splitlines()[0][:120]}", "",
+                  f"{issue['summary_date']} · {issue['status']} · {issue['severity']} · {issue.get('project_name') or '未分组'}", "",
+                  issue.get("solution") or "尚无解决方案", ""]
+    lines += ["## 已确认每日总结", ""]
+    for summary in data["summaries"]:
+        lines += [f"### {summary['summary_date']}", ""]
+        lines += [f"- {point}" for point in summary["outline"]]
+        lines += ["", summary["details"] or summary.get("confirmed_manual_notes") or "无详细内容", ""]
+    return "\n".join(lines).encode("utf-8-sig")
+
+
+def csv_report(data: dict[str, Any]) -> bytes:
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["记录类型", "项目", "标题/日期", "状态", "优先级/等级", "截止/记录日期", "标签", "详细内容", "解决方案"])
+    for task in data["tasks"]:
+        writer.writerow(["任务", task.get("project_name") or "未分组", task["title"], task["status"], task["priority"],
+                         task.get("due_date") or "", ",".join(task["tags"]), task.get("description") or "", task.get("solution") or ""])
+    for issue in data["issues"]:
+        writer.writerow(["问题", issue.get("project_name") or "未分组", issue["content"], issue["status"], issue["severity"],
+                         issue["summary_date"], ",".join(issue["tags"]), issue["content"], issue.get("solution") or ""])
+    for summary in data["summaries"]:
+        writer.writerow(["每日总结", data["project"]["name"] if data["project"] else "全部", summary["summary_date"], "已确认", "",
+                         summary["summary_date"], "", "；".join(summary["outline"]) + "\n" + (summary["details"] or ""), ""])
+    return output.getvalue().encode("utf-8-sig")
+
+
+def pdf_report(data: dict[str, Any]) -> bytes:
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.enums import TA_CENTER
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from reportlab.pdfbase.ttfonts import TTFont
+        from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    except ImportError as exc:
+        raise APIError(500, "PDF 组件未安装，请重新构建桌面应用") from exc
+    font_name = "XuguangCN"
+    font_candidates = [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "simhei.ttf"]
+    font_path = next((path for path in font_candidates if path.is_file()), None)
+    if font_path:
+        pdfmetrics.registerFont(TTFont(font_name, str(font_path)))
+    else:
+        font_name = "STSong-Light"
+        pdfmetrics.registerFont(UnicodeCIDFont(font_name))
+    buffer = io.BytesIO()
+    scope = data["project"]["name"] if data["project"] else "全部数据"
+    document = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm,
+                                 topMargin=18 * mm, bottomMargin=18 * mm, title=f"序光待办 - {scope}")
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("CNTitle", parent=styles["Title"], fontName=font_name, fontSize=21,
+                                 leading=29, textColor=colors.HexColor("#182033"), alignment=TA_CENTER, spaceAfter=8)
+    h1 = ParagraphStyle("CNH1", parent=styles["Heading1"], fontName=font_name, fontSize=15,
+                        leading=21, textColor=colors.HexColor("#3f46b8"), spaceBefore=12, spaceAfter=8)
+    h2 = ParagraphStyle("CNH2", parent=styles["Heading2"], fontName=font_name, fontSize=11,
+                        leading=16, textColor=colors.HexColor("#182033"), spaceBefore=7, spaceAfter=3)
+    body = ParagraphStyle("CNBody", parent=styles["BodyText"], fontName=font_name, fontSize=9,
+                          leading=14, textColor=colors.HexColor("#4b5568"), spaceAfter=5)
+    meta = ParagraphStyle("CNMeta", parent=body, fontSize=8, leading=12, textColor=colors.HexColor("#7c8496"))
+    story = [Paragraph(f"序光待办 - {html.escape(scope)}", title_style),
+             Paragraph(f"导出时间：{html.escape(data['exported_at'])}", meta), Spacer(1, 5 * mm)]
+    stats = [["任务", "问题记录", "已确认总结"], [str(len(data["tasks"])), str(len(data["issues"])), str(len(data["summaries"]))]]
+    table = Table(stats, colWidths=[52 * mm] * 3, rowHeights=[9 * mm, 11 * mm])
+    table.setStyle(TableStyle([("FONTNAME", (0, 0), (-1, -1), font_name), ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                               ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef0ff")),
+                               ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#555ea8")),
+                               ("TEXTCOLOR", (0, 1), (-1, 1), colors.HexColor("#182033")),
+                               ("FONTSIZE", (0, 0), (-1, 0), 8), ("FONTSIZE", (0, 1), (-1, 1), 14),
+                               ("BOX", (0, 0), (-1, -1), .5, colors.HexColor("#d9dced")),
+                               ("INNERGRID", (0, 0), (-1, -1), .3, colors.HexColor("#e3e5f0"))]))
+    story += [table, Spacer(1, 6 * mm), Paragraph("任务", h1)]
+    status_names = {"current": "当前进行", "doing": "进行中", "todo": "待处理", "archived": "已归档", "done": "已完成"}
+    priority_names = {"urgent": "紧急", "high": "高", "medium": "中", "low": "低"}
+    for task in data["tasks"]:
+        story.append(Paragraph(html.escape(task["title"]), h2))
+        task_meta = f"{task.get('project_name') or '未分组'} · {status_names.get(task['status'], task['status'])} · {priority_names.get(task['priority'], task['priority'])}优先级 · {task.get('due_date') or '无截止时间'}"
+        story.append(Paragraph(html.escape(task_meta), meta))
+        if task.get("description"):
+            story.append(Paragraph(html.escape(task["description"]).replace("\n", "<br/>")[:6000], body))
+        if task.get("solution"):
+            story.append(Paragraph("解决方案", h2))
+            story.append(Paragraph(html.escape(task["solution"]).replace("\n", "<br/>")[:12000], body))
+    if data["issues"]:
+        story.append(PageBreak())
+        story.append(Paragraph("问题记录", h1))
+        for issue in data["issues"]:
+            story.append(Paragraph(html.escape(issue["content"]).replace("\n", "<br/>")[:3000], h2))
+            story.append(Paragraph(html.escape(f"{issue['summary_date']} · {issue['status']} · {issue['severity']} · {issue.get('project_name') or '未分组'}"), meta))
+            if issue.get("solution"):
+                story.append(Paragraph("解决方案：" + html.escape(issue["solution"]).replace("\n", "<br/>")[:5000], body))
+    if data["summaries"]:
+        story.append(PageBreak())
+        story.append(Paragraph("已确认每日总结", h1))
+        for summary in data["summaries"]:
+            story.append(Paragraph(summary["summary_date"], h2))
+            for point in summary["outline"]:
+                story.append(Paragraph("- " + html.escape(point), body))
+            details = summary["details"] or summary.get("confirmed_manual_notes") or "无详细内容"
+            story.append(Paragraph(html.escape(details).replace("\n", "<br/>")[:10000], body))
+
+    def footer(canvas: Any, doc: Any) -> None:
+        canvas.saveState()
+        canvas.setFont(font_name, 8)
+        canvas.setFillColor(colors.HexColor("#8a91a2"))
+        canvas.drawString(18 * mm, 10 * mm, "序光待办本地数据报告")
+        canvas.drawRightString(A4[0] - 18 * mm, 10 * mm, f"第 {doc.page} 页")
+        canvas.restoreState()
+
+    document.build(story, onFirstPage=footer, onLaterPages=footer)
+    return buffer.getvalue()
+
+
+def export_report(format_name: str, project_id: str | None = None) -> tuple[bytes, str, str]:
+    data = export_report_data(project_id)
+    scope = data["project"]["name"] if data["project"] else "全部数据"
+    safe_scope = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", scope).strip("-") or "report"
+    date = now_iso()[:10]
+    if format_name == "markdown":
+        return markdown_report(data), "text/markdown; charset=utf-8", f"序光待办-{safe_scope}-{date}.md"
+    if format_name == "csv":
+        return csv_report(data), "text/csv; charset=utf-8", f"序光待办-{safe_scope}-{date}.csv"
+    if format_name == "pdf":
+        return pdf_report(data), "application/pdf", f"序光待办-{safe_scope}-{date}.pdf"
+    raise APIError(400, "导出格式仅支持 markdown、csv 或 pdf")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "LocalTodo/1.0"
 
@@ -1085,6 +2147,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime_type)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Content-Disposition", "inline")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def send_download(self, content: bytes, mime_type: str, filename: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", mime_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(filename)}")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(content)
@@ -1124,6 +2195,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, "time": now_iso(), "database": str(DB_PATH)})
             if path == "/api/agents" and method == "GET":
                 return self.send_json(200, [{k: v for k, v in a.items() if k != "prompt"} for a in AGENTS])
+            if path == "/api/projects" and method == "GET":
+                return self.send_json(200, project_list_data())
+            if path == "/api/projects" and method == "POST":
+                return self.send_json(201, save_project(self.body()))
+            if len(parts) == 3 and parts[:2] == ["api", "projects"]:
+                if method == "PATCH":
+                    return self.send_json(200, save_project(self.body(), parts[2]))
+                if method == "DELETE":
+                    return self.send_json(200, delete_project(parts[2]))
+            if path == "/api/export" and method == "GET":
+                query = parse_qs(parsed.query)
+                content, mime_type, filename = export_report(
+                    query.get("format", ["markdown"])[0], query.get("project_id", [None])[0]
+                )
+                return self.send_download(content, mime_type, filename)
             if path == "/api/tasks" and method == "GET":
                 return self.list_tasks(parse_qs(parsed.query))
             if path == "/api/tasks" and method == "POST":
@@ -1132,6 +2218,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self.body()
                 text = str(payload.get("text", "")).strip()
                 parsed_task, source, warning = smart_quick_parse(text, payload.get("config"))
+                if "project_id" in payload:
+                    parsed_task["project_id"] = normalize_project_id(payload.get("project_id"))
                 task = create_task_record(parsed_task)
                 return self.send_json(201, {"task": task, "parsed": parsed_task, "source": source, "warning": warning})
             if path == "/api/tasks/batch" and method == "POST":
@@ -1152,8 +2240,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise APIError(404, "标签历史不存在")
                 return self.send_json(200, {"ok": True})
             if path == "/api/timers/active" and method == "GET":
-                timers = active_timers_data()
-                return self.send_json(200, {"timers": timers, "timer": timers[0] if timers else None})
+                return self.send_json(200, timer_state_data())
+            if path == "/api/timers/pause-all" and method == "POST":
+                return self.send_json(200, pause_all_timers())
+            if path == "/api/timers/resume-all" and method == "POST":
+                return self.send_json(200, resume_all_timers())
             if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "subtasks":
                 if method == "GET":
                     return self.send_json(200, enriched_task_by_id(parts[2])["subtasks"])
@@ -1189,6 +2280,42 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, daily_summary_data(requested))
             if path == "/api/daily-summary" and method in ("POST", "PATCH"):
                 return self.send_json(200, save_daily_summary(self.body()))
+            if path == "/api/daily-summaries" and method == "GET":
+                requested = parse_qs(parsed.query).get("month", [now_iso()[:7]])[0]
+                return self.send_json(200, confirmed_daily_summaries(requested))
+            if path == "/api/daily-issues" and method == "POST":
+                return self.send_json(201, create_daily_issue(self.body()))
+            if path == "/api/daily-issues" and method == "GET":
+                requested_status = parse_qs(parsed.query).get("status", ["all"])[0]
+                return self.send_json(200, all_daily_issues(requested_status))
+            if path == "/api/daily-issues/batch" and method == "POST":
+                return self.send_json(200, batch_daily_issues(self.body()))
+            if len(parts) == 3 and parts[:2] == ["api", "daily-issues"]:
+                if method == "PATCH":
+                    return self.send_json(200, update_daily_issue(parts[2], self.body()))
+                if method == "DELETE":
+                    return self.send_json(200, delete_daily_issue(parts[2]))
+            if len(parts) == 4 and parts[:2] == ["api", "daily-issues"] and method == "POST":
+                if parts[3] == "convert":
+                    return self.send_json(201, convert_daily_issue_to_task(parts[2]))
+                if parts[3] == "updates":
+                    return self.send_json(201, add_daily_issue_update(parts[2], self.body()))
+                if parts[3] == "attachments":
+                    return self.send_json(201, create_daily_issue_attachment(parts[2], self.body()))
+                if parts[3] == "links":
+                    return self.send_json(201, link_daily_issue_task(parts[2], self.body()))
+                if parts[3] == "analyze":
+                    return self.send_json(200, analyze_daily_issue(parts[2], self.body()))
+            if (len(parts) == 5 and parts[:2] == ["api", "daily-issues"] and
+                    parts[3] == "links" and method == "DELETE"):
+                return self.send_json(200, unlink_daily_issue_task(parts[2], parts[4]))
+            if len(parts) == 3 and parts[:2] == ["api", "daily-issue-updates"] and method == "DELETE":
+                return self.send_json(200, delete_daily_issue_update(parts[2]))
+            if len(parts) == 4 and parts[:2] == ["api", "daily-issue-attachments"] and parts[3] == "content" and method == "GET":
+                content, mime_type = daily_issue_attachment_content(parts[2])
+                return self.send_binary(200, content, mime_type)
+            if len(parts) == 3 and parts[:2] == ["api", "daily-issue-attachments"] and method == "DELETE":
+                return self.send_json(200, delete_daily_issue_attachment(parts[2]))
             if path == "/api/settings" and method == "GET":
                 return self.get_settings()
             if path == "/api/settings" and method in ("POST", "PATCH"):
@@ -1220,11 +2347,16 @@ class Handler(BaseHTTPRequestHandler):
                 where.append(f"{key}=?")
                 args.append(query[key][0])
         if query.get("q"):
-            where.append("(title LIKE ? OR description LIKE ?)")
+            where.append("(title LIKE ? OR description LIKE ? OR solution LIKE ?)")
             term = "%" + query["q"][0] + "%"
-            args += [term, term]
+            args += [term, term, term]
         sql = "SELECT * FROM tasks" + (" WHERE " + " AND ".join(where) if where else "")
-        sql += " ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, due_date IS NULL, due_date, created_at DESC"
+        sql += (
+            " ORDER BY CASE status WHEN 'current' THEN 0 WHEN 'doing' THEN 1 WHEN 'todo' THEN 2 "
+            "WHEN 'archived' THEN 3 WHEN 'done' THEN 4 ELSE 5 END, "
+            "CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, "
+            "due_date IS NULL, due_date ASC, created_at ASC"
+        )
         with db() as conn:
             rows = conn.execute(sql, args).fetchall()
         self.send_json(200, enrich_tasks(list(rows)))
