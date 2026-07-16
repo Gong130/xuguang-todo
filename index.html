@@ -19,9 +19,11 @@
           <li><button class="nav-item" data-filter="todo"><span>○</span>待处理<span class="count" id="todoCount">0</span></button></li>
           <li><button class="nav-item" data-filter="doing"><span>◐</span>进行中<span class="count" id="doingCount">0</span></button></li>
           <li><button class="nav-item" data-filter="current"><span>▶</span>当前进行<span class="count" id="currentCount">0</span></button></li>
-          <li><button class="nav-item" data-filter="done"><span>●</span>已完成<span class="count" id="doneCount">0</span></button></li>
+          <li><button class="nav-item" data-view="history"><span>●</span>完成记录<span class="count" id="doneCount">0</span></button></li>
+          <li><button class="nav-item" data-view="issues"><span>◇</span>问题记录<span class="count" id="issueNavCount">0</span></button></li>
           <li><button class="nav-item" data-view="summary"><span>▤</span>每日总结</button></li>
           <li><button class="nav-item" data-view="calendar"><span>▦</span>任务日历</button></li>
+          <li><button class="nav-item" data-view="projects"><span>◆</span>项目中心<span class="count" id="projectNavCount">0</span></button></li>
         </ul>
       </section>
       <section class="nav-section">
@@ -43,8 +45,11 @@
     <header class="topbar">
       <button class="icon-btn mobile-menu" id="menuButton" aria-label="打开导航">☰</button>
       <label class="search" id="searchBox"><span aria-hidden="true">⌕</span><input class="search-input" id="searchInput" type="search" placeholder="搜索任务…"><kbd class="shortcut">/</kbd></label>
-      <button class="active-timer-bar" id="activeTimerBar" type="button" hidden><i></i><span id="activeTimerTitle"></span><strong id="activeTimerClock">00:00</strong><span aria-hidden="true">■</span></button>
-      <div class="topbar-actions"><button class="btn btn-primary" id="newTaskTop"><span>＋</span><span class="btn-label">新建任务</span></button></div>
+      <div class="timer-cluster" id="timerCluster" hidden>
+        <button class="active-timer-bar" id="activeTimerBar" type="button" hidden><i></i><span id="activeTimerTitle"></span><strong id="activeTimerClock">00:00</strong><span aria-hidden="true">■</span></button>
+        <button class="timer-group-button" id="timerGroupButton" type="button"><span id="timerGroupIcon">Ⅱ</span><strong id="timerGroupLabel">全部暂停</strong></button>
+      </div>
+      <div class="topbar-actions"><button class="btn" id="openCommandPalette" type="button"><span>⌘</span><span class="btn-label">快捷操作</span><kbd class="shortcut">Ctrl K</kbd></button><button class="btn btn-primary" id="newTaskTop"><span>＋</span><span class="btn-label">新建任务</span></button></div>
     </header>
 
     <section class="page" id="tasksView">
@@ -63,10 +68,11 @@
       </form>
       <div class="toolbar">
         <div class="toolbar-group" role="group" aria-label="状态筛选">
-          <button class="filter-chip is-active" data-status="all">全部</button><button class="filter-chip" data-status="todo">待处理</button><button class="filter-chip" data-status="doing">进行中</button><button class="filter-chip" data-status="current">当前进行</button><button class="filter-chip" data-status="done">已完成</button>
+          <button class="filter-chip is-active" data-status="all">全部</button><button class="filter-chip" data-status="todo">待处理</button><button class="filter-chip" data-status="doing">进行中</button><button class="filter-chip" data-status="current">当前进行</button><button class="filter-chip" data-status="done">今日完成</button>
         </div>
         <div class="toolbar-group">
           <select class="select" id="tagFilter" aria-label="按标签筛选"><option value="">全部标签</option></select>
+          <select class="select" id="projectFilter" aria-label="按项目筛选"><option value="">全部项目</option></select>
           <button class="btn btn-sm" id="manageTags" type="button">管理标签</button>
           <select class="select" id="priorityFilter" aria-label="优先级筛选"><option value="">全部优先级</option><option value="urgent">紧急</option><option value="high">高</option><option value="medium">中</option><option value="low">低</option></select>
         </div>
@@ -86,13 +92,32 @@
       <div class="empty-state" id="emptyState" hidden><div class="empty-state-inner"><div class="empty-icon">✓</div><h2 class="empty-title">这里很清爽</h2><p class="empty-text">添加一个任务，或让多 Agent 帮你把目标拆成行动。</p><button class="btn btn-primary" id="emptyAdd">添加第一个任务</button></div></div>
     </section>
 
+    <section class="page" id="historyView" hidden>
+      <div class="page-header"><div><h1 class="page-title">完成记录</h1><p class="page-subtitle">集中查看今天以前完成的任务；今天完成的任务仍保留在工作界面。</p></div></div>
+      <div class="stats-grid history-stats">
+        <article class="stat-card"><div class="stat-label">历史完成</div><div class="stat-value" id="historyTotalCount">0</div><div class="stat-hint">不含今天完成</div></article>
+        <article class="stat-card"><div class="stat-label">近 7 天</div><div class="stat-value" id="historyWeekCount">0</div><div class="stat-hint">近期完成记录</div></article>
+        <article class="stat-card"><div class="stat-label">预计投入</div><div class="stat-value history-stat-compact" id="historyMinutes">0 分钟</div><div class="stat-hint">基于历史任务预计用时</div></article>
+      </div>
+      <section class="agent-panel completion-history-panel">
+        <div class="completion-history-toolbar">
+          <label class="history-search"><span>⌕</span><input class="input" id="historySearch" type="search" placeholder="搜索已完成任务、说明或标签…"></label>
+          <select class="select" id="historyTagFilter"><option value="">全部标签</option></select>
+          <select class="select" id="historyProjectFilter"><option value="">全部项目</option></select>
+          <span class="summary-count-label" id="historyCountLabel">显示 0 / 0 项</span>
+        </div>
+        <ul class="task-list completion-history-list" id="completionHistoryList"></ul>
+        <div class="summary-empty completion-history-empty" id="completionHistoryEmpty" hidden>还没有今天以前的完成记录。</div>
+      </section>
+    </section>
+
     <section class="page" id="summaryView" hidden>
       <div class="page-header">
-        <div><h1 class="page-title">每日总结</h1><p class="page-subtitle">回顾完成的事情，记录收获，并为明天留下一条清晰路径。</p></div>
+        <div><h1 class="page-title">每日总结</h1><p class="page-subtitle">只聚焦当天完成的内容，用清晰大纲和详细记录沉淀今日成果。</p></div>
         <div class="page-actions"><label class="summary-date-label"><span>复盘日期</span><input class="input" id="summaryDate" type="date"></label></div>
       </div>
       <div class="stats-grid summary-stats">
-        <article class="stat-card"><div class="stat-label">完成任务</div><div class="stat-value" id="summaryCount">0</div><div class="stat-hint">当天标记完成</div></article>
+        <article class="stat-card"><div class="stat-label">完成事项</div><div class="stat-value" id="summaryCount">0</div><div class="stat-hint" id="summaryCountHint">当天标记完成的任务与子任务</div></article>
         <article class="stat-card"><div class="stat-label">预计投入</div><div class="stat-value" id="summaryMinutes">0 分钟</div><div class="stat-hint">基于任务预计用时</div></article>
         <article class="stat-card"><div class="stat-label">高优先级成果</div><div class="stat-value" id="summaryHigh">0</div><div class="stat-hint">紧急及高优先级</div></article>
       </div>
@@ -100,39 +125,116 @@
         <section class="agent-panel summary-card">
           <div class="agent-panel-header"><h2 class="agent-panel-title">✓ 当天完成</h2><span class="summary-count-label" id="summaryTaskLabel">0 项</span></div>
           <ul class="summary-task-list" id="summaryTaskList"></ul>
-          <div class="summary-empty" id="summaryEmpty" hidden>这一天还没有已完成的任务。</div>
+          <div class="summary-empty" id="summaryEmpty" hidden>这一天还没有已完成的任务或子任务。</div>
         </section>
         <section class="agent-panel summary-card">
-          <div class="agent-panel-header"><h2 class="agent-panel-title">✦ AI 复盘</h2><button class="btn btn-primary btn-sm" id="generateSummary">生成总结</button></div>
-          <div class="summary-ai" id="aiSummary"><p>完成任务后，可以让 DeepSeek 帮你提炼成果和明日建议。</p></div>
+          <div class="agent-panel-header"><h2 class="agent-panel-title">✦ 今日内容总结</h2><button class="btn btn-primary btn-sm" id="generateSummary">生成总结</button></div>
+          <div class="summary-ai" id="aiSummary"><p>完成任务或子任务后，可以让 DeepSeek 生成今日大纲和详细内容。</p></div>
         </section>
         <section class="agent-panel summary-card summary-notes-card">
           <div class="agent-panel-header"><h2 class="agent-panel-title">我的记录</h2><span class="save-status" id="summarySaveStatus"></span></div>
           <form class="summary-form" id="summaryForm">
-            <label class="field"><span class="field-label">今天的收获与感受</span><textarea class="textarea" id="summaryNotes" placeholder="哪些事情推进得很好？遇到了什么阻碍？"></textarea></label>
-            <label class="field"><span class="field-label">明天最重要的事</span><textarea class="textarea" id="tomorrowPlan" placeholder="明天首先要完成什么？"></textarea></label>
-            <div class="summary-form-actions"><button class="btn btn-primary" type="submit">保存复盘</button></div>
+            <label class="field field-full"><span class="field-label">今日补充内容</span><textarea class="textarea" id="summaryNotes" placeholder="补充今天完成的具体内容、产出、数据或背景，AI 会将这些信息纳入总结。"></textarea></label>
+            <div class="summary-form-actions">
+              <span class="summary-confirm-hint" id="summaryConfirmHint">确认后会作为正式记录显示在日历中</span>
+              <button class="btn" type="submit">保存草稿</button>
+              <button class="btn btn-primary" id="confirmSummary" type="button">确认并加入日历</button>
+            </div>
           </form>
         </section>
       </div>
     </section>
 
+    <section class="page" id="issuesView" hidden>
+      <div class="page-header">
+        <div><h1 class="page-title">问题记录</h1><p class="page-subtitle">先记录尚未解决的问题，不占用待办列表；确认需要行动时再转换成任务。</p></div>
+      </div>
+      <div class="stats-grid issue-stats">
+        <article class="stat-card"><div class="stat-label">待处理问题</div><div class="stat-value" id="issueOpenCount">0</div><div class="stat-hint">开放、调查及等待中</div></article>
+        <article class="stat-card"><div class="stat-label">阻塞问题</div><div class="stat-value" id="issueBlockingCount">0</div><div class="stat-hint">需要优先关注</div></article>
+        <article class="stat-card"><div class="stat-label">近 7 天新增</div><div class="stat-value" id="issueNewCount">0</div><div class="stat-hint">新记录的问题</div></article>
+        <article class="stat-card"><div class="stat-label">近 7 天已解决</div><div class="stat-value" id="issueResolvedCount">0</div><div class="stat-hint">解决与转任务记录</div></article>
+        <article class="stat-card"><div class="stat-label">平均解决时间</div><div class="stat-value issue-stat-compact" id="issueAverageTime">—</div><div class="stat-hint">基于已解决问题</div></article>
+        <article class="stat-card"><div class="stat-label">常见问题类型</div><div class="stat-value issue-stat-compact" id="issueTopTag">—</div><div class="stat-hint">按问题标签统计</div></article>
+      </div>
+      <section class="agent-panel issue-workspace">
+        <div class="agent-panel-header"><div><h2 class="agent-panel-title">◇ 记录未解决问题</h2><p class="summary-card-subtitle">保存后仅作为问题记录，不会自动创建任务</p></div></div>
+        <form class="issue-add-form issue-workspace-form" id="issueForm">
+          <textarea class="textarea" id="issueContent" rows="3" maxlength="5000" placeholder="填写遇到的问题、阻碍、风险或尚待确认的事项…" required></textarea>
+          <label class="field issue-date-field"><span class="field-label">记录日期</span><input class="input" id="issueDate" type="date" required></label>
+          <label class="field"><span class="field-label">等级</span><select class="select" id="issueSeverity"><option value="medium">一般</option><option value="low">较低</option><option value="high">重要</option><option value="blocking">阻塞</option></select></label>
+          <label class="field"><span class="field-label">标签</span><input class="input" id="issueTags" list="issueTagSuggestions" placeholder="项目、客户、技术…"></label>
+          <label class="field"><span class="field-label">所属项目</span><select class="select" id="issueProject"><option value="">未分组</option></select></label>
+          <label class="field"><span class="field-label">下次跟进</span><input class="input" id="issueFollowUp" type="datetime-local"></label>
+          <button class="btn btn-primary" type="submit">保存问题</button>
+        </form>
+        <div class="issue-toolbar">
+          <label class="issue-search"><span>⌕</span><input class="input" id="issueSearch" type="search" placeholder="搜索问题、标签、进展或方案…"></label>
+          <div class="issue-filter-group">
+            <select class="select" id="issueStatusFilter"><option value="active">所有待处理状态</option><option value="all">全部状态</option><option value="open">待处理</option><option value="investigating">调查中</option><option value="waiting">等待外部</option><option value="resolved">已解决</option><option value="converted">已转任务</option><option value="archived">已归档</option></select>
+            <select class="select" id="issueSeverityFilter"><option value="">全部等级</option><option value="blocking">阻塞</option><option value="high">重要</option><option value="medium">一般</option><option value="low">较低</option></select>
+            <select class="select" id="issueTagFilter"><option value="">全部标签</option></select>
+            <select class="select" id="issueProjectFilter"><option value="">全部项目</option></select>
+            <button class="btn btn-sm" id="issueBatchMode" type="button">☑ 批量操作</button>
+          </div>
+        </div>
+        <div class="issue-batch-bar" id="issueBatchBar" hidden>
+          <strong id="issueBatchCount">已选择 0 项</strong>
+          <select class="select" id="issueBatchStatus"><option value="">状态不变</option><option value="open">设为待处理</option><option value="investigating">设为调查中</option><option value="waiting">设为等待外部</option><option value="resolved">设为已解决</option><option value="archived">归档</option></select>
+          <select class="select" id="issueBatchSeverity"><option value="">等级不变</option><option value="blocking">阻塞</option><option value="high">重要</option><option value="medium">一般</option><option value="low">较低</option></select>
+          <input class="input" id="issueBatchTag" list="issueTagSuggestions" placeholder="添加标签">
+          <button class="btn btn-primary btn-sm" id="issueBatchApply" type="button">应用修改</button>
+          <button class="btn btn-sm" id="issueBatchConvert" type="button">转为任务</button>
+          <button class="btn btn-danger btn-sm" id="issueBatchDelete" type="button">删除</button>
+        </div>
+        <div class="issue-list-header"><span class="summary-count-label" id="issueCountLabel">0 条记录</span><span>点击问题卡片可查看进展、附件、关联任务与 AI 分析</span></div>
+        <div class="daily-issue-list issue-workspace-list" id="dailyIssueList"></div>
+        <div class="summary-empty issue-empty" id="dailyIssueEmpty">还没有问题记录。</div>
+      </section>
+    </section>
+
     <section class="page" id="calendarView" hidden>
       <div class="page-header">
-        <div><h1 class="page-title">任务日历</h1><p class="page-subtitle">从月历查看截止安排，点击日期即可浏览或添加当天任务。</p></div>
+        <div><h1 class="page-title">任务与总结日历</h1><p class="page-subtitle">从月历查看截止安排和已确认的每日总结，点击日期即可浏览记录。</p></div>
         <div class="page-actions calendar-nav"><button class="icon-btn" id="calendarPrev" aria-label="上个月">‹</button><button class="btn" id="calendarToday">今天</button><button class="icon-btn" id="calendarNext" aria-label="下个月">›</button></div>
       </div>
       <div class="calendar-layout">
         <section class="calendar-panel">
-          <div class="calendar-panel-header"><h2 id="calendarMonthLabel"></h2><span class="calendar-legend"><i></i> 截止任务</span></div>
+          <div class="calendar-panel-header"><h2 id="calendarMonthLabel"></h2><span class="calendar-legend"><span><i></i> 截止任务</span><span><i class="is-summary"></i> 日总结</span></span></div>
           <div class="calendar-weekdays" aria-hidden="true"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
           <div class="calendar-grid" id="calendarGrid"></div>
         </section>
         <aside class="calendar-agenda agent-panel">
           <div class="agent-panel-header"><div><p class="calendar-agenda-kicker">当天安排</p><h2 class="agent-panel-title" id="calendarSelectedLabel"></h2></div><button class="btn btn-primary btn-sm" id="calendarAddTask">＋ 新建</button></div>
+          <section class="calendar-summary-record" id="calendarSummaryRecord" hidden>
+            <div class="calendar-summary-record-head"><div><span>已确认总结</span><small id="calendarSummaryConfirmedAt"></small></div><button class="btn btn-sm" id="calendarOpenSummary" type="button">查看 / 更新</button></div>
+            <ol id="calendarSummaryOutline"></ol>
+            <p id="calendarSummaryDetails"></p>
+          </section>
           <div class="calendar-agenda-list" id="calendarAgendaList"></div>
           <div class="summary-empty" id="calendarAgendaEmpty" hidden>当天没有截止任务。</div>
         </aside>
+      </div>
+    </section>
+
+    <section class="page" id="projectsView" hidden>
+      <div class="page-header"><div><h1 class="page-title">项目中心</h1><p class="page-subtitle">用项目归集任务、问题、附件和相关每日总结。</p></div></div>
+      <div class="stats-grid project-stats">
+        <article class="stat-card"><div class="stat-label">项目数量</div><div class="stat-value" id="projectCount">0</div><div class="stat-hint">当前项目</div></article>
+        <article class="stat-card"><div class="stat-label">项目任务</div><div class="stat-value" id="projectTaskCount">0</div><div class="stat-hint">已归入项目</div></article>
+        <article class="stat-card"><div class="stat-label">开放问题</div><div class="stat-value" id="projectIssueCount">0</div><div class="stat-hint">项目内待解决</div></article>
+      </div>
+      <div class="project-layout">
+        <section class="agent-panel project-editor-panel">
+          <div class="agent-panel-header"><div><h2 class="agent-panel-title" id="projectFormTitle">新建项目</h2><p class="summary-card-subtitle">名称、说明和识别颜色都可随时修改</p></div></div>
+          <form class="modal-body form-grid" id="projectForm">
+            <label class="field field-full"><span class="field-label">项目名称 *</span><input class="input" id="projectName" maxlength="120" required></label>
+            <label class="field field-full"><span class="field-label">项目说明</span><textarea class="textarea" id="projectDescription" rows="4" maxlength="2000"></textarea></label>
+            <label class="field"><span class="field-label">识别颜色</span><input class="project-color-input" id="projectColor" type="color" value="#6366f1"></label>
+            <div class="project-form-actions"><button class="btn" id="cancelProjectEdit" type="button" hidden>取消编辑</button><button class="btn btn-primary" type="submit">保存项目</button></div>
+          </form>
+        </section>
+        <section class="agent-panel"><div class="agent-panel-header"><h2 class="agent-panel-title">全部项目</h2></div><div class="project-list" id="projectList"></div><div class="summary-empty" id="projectEmpty">还没有项目。</div></section>
       </div>
     </section>
 
@@ -156,7 +258,8 @@
         <label class="field field-full"><span class="field-label">模型</span><select class="select" id="model"><option value="deepseek-v4-flash">DeepSeek V4 Flash（推荐）</option><option value="deepseek-v4-pro">DeepSeek V4 Pro</option><option value="deepseek-chat">deepseek-chat（旧兼容名）</option><option value="deepseek-reasoner">deepseek-reasoner（旧兼容名）</option></select></label>
         <div class="field field-full"><button class="btn btn-primary" type="submit">保存设置</button><p class="field-hint">留空 API Key 会保留当前配置；也可通过 DEEPSEEK_API_KEY 环境变量配置。</p></div>
       </form></div>
-      <div class="agent-panel backup-panel"><div><h2 class="agent-panel-title">数据备份与恢复</h2><p class="page-subtitle">备份包含任务、子任务、计时、总结、标签和 AI 规划记录；API Key 始终保留在本机，不会写入备份文件。</p></div><div class="backup-actions"><button class="btn btn-primary" id="exportBackup" type="button">导出备份</button><button class="btn" id="importBackup" type="button">恢复备份</button><input id="backupFile" type="file" accept="application/json,.json" hidden></div></div>
+      <div class="agent-panel backup-panel"><div><h2 class="agent-panel-title">数据备份与恢复</h2><p class="page-subtitle">备份包含项目、任务、子任务、计时、总结、标签和 AI 规划记录；API Key 始终保留在本机，不会写入备份文件。</p></div><div class="backup-actions"><button class="btn btn-primary" id="exportBackup" type="button">导出备份</button><button class="btn" id="importBackup" type="button">恢复备份</button><input id="backupFile" type="file" accept="application/json,.json" hidden></div></div>
+      <div class="agent-panel export-panel"><div><h2 class="agent-panel-title">数据报告导出</h2><p class="page-subtitle">导出全部数据或指定项目，包含任务、问题记录和已确认每日总结。</p></div><div class="export-controls"><select class="select" id="exportProject"><option value="">全部数据</option></select><button class="btn" data-export-format="markdown" type="button">Markdown</button><button class="btn" data-export-format="csv" type="button">CSV</button><button class="btn btn-primary" data-export-format="pdf" type="button">PDF</button></div></div>
     </section>
   </main>
 </div>
@@ -177,10 +280,12 @@
       <div class="modal-body form-grid">
         <label class="field field-full"><span class="field-label">标题 *</span><input class="input" id="taskTitle" maxlength="200" required></label>
         <label class="field field-full"><span class="field-label">说明</span><textarea class="textarea" id="taskDescription"></textarea></label>
+        <label class="field field-full task-solution-field"><span class="field-label">解决方案</span><textarea class="textarea" id="taskSolution" rows="6" maxlength="50000" placeholder="写下具体步骤、关键判断、所需资源或可直接执行的方法…"></textarea><span class="field-hint">支持多行内容，会在任务卡中完整、清晰展示</span></label>
         <label class="field"><span class="field-label">状态</span><select class="select" id="taskStatus"><option value="todo">待处理</option><option value="doing">进行中</option><option value="current">当前进行（开始计时）</option><option value="done">已完成</option><option value="archived">已归档</option></select></label>
         <label class="field"><span class="field-label">优先级</span><select class="select" id="taskPriority"><option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option><option value="urgent">紧急</option></select></label>
         <label class="field"><span class="field-label">截止时间</span><input class="input" id="taskDue" type="datetime-local"></label>
         <label class="field"><span class="field-label">预计用时（分钟）</span><input class="input" id="taskMinutes" type="number" min="0" step="5"></label>
+        <label class="field field-full"><span class="field-label">所属项目</span><select class="select" id="taskProject"><option value="">未分组</option></select></label>
         <div class="field field-full">
           <span class="field-label">标签</span>
           <div class="task-tag-picker" id="taskTagPicker"></div>
@@ -203,6 +308,11 @@
       </section>
       <section class="resource-section">
         <div class="resource-section-header"><div><h3>附件与链接</h3><p>单个文件最大 8MB，数据仅保存在本机</p></div><label class="btn btn-sm file-picker-button">＋ 添加文件<input id="resourceFiles" type="file" multiple hidden></label></div>
+        <div class="image-paste-zone" id="imagePasteZone" tabindex="0" role="button" aria-label="粘贴剪贴板图片">
+          <span class="image-paste-icon">▧</span>
+          <span><strong>直接粘贴图片</strong><small>点击这里后按 Ctrl+V，或在此弹窗内直接粘贴</small></span>
+          <kbd>Ctrl V</kbd>
+        </div>
         <div class="attachment-list" id="attachmentList"></div>
         <div class="summary-empty" id="attachmentEmpty">还没有附件或链接。</div>
         <form class="link-add-form" id="linkAddForm"><input class="input" id="resourceLinkName" maxlength="240" placeholder="链接名称" required><input class="input" id="resourceLinkUrl" type="url" placeholder="https://…" required><button class="btn btn-sm" type="submit">添加链接</button></form>
@@ -211,7 +321,86 @@
     <footer class="modal-footer"><span class="resource-save-status" id="resourceSaveStatus"></span><button class="btn" type="button" data-close-resources>完成</button></footer>
   </section>
 </div>
+<div class="modal-backdrop" id="issueDetailModal" hidden>
+  <section class="modal issue-detail-modal" role="dialog" aria-modal="true" aria-labelledby="issueDetailTitle">
+    <header class="modal-header"><div><h2 class="modal-title" id="issueDetailTitle">问题详情</h2><p class="modal-subtitle" id="issueDetailMeta"></p></div><button class="icon-btn icon-btn-sm modal-close" data-close-issue-detail aria-label="关闭">×</button></header>
+    <div class="issue-detail-body">
+      <section class="issue-detail-section issue-settings-section">
+        <div class="issue-detail-section-header"><div><h3>问题信息</h3><p>编辑状态、等级、标签和跟进提醒</p></div></div>
+        <textarea class="textarea" id="issueDetailContent" rows="4" maxlength="5000"></textarea>
+        <div class="issue-detail-fields">
+          <label class="field"><span class="field-label">状态</span><select class="select" id="issueDetailStatus"><option value="open">待处理</option><option value="investigating">调查中</option><option value="waiting">等待外部</option><option value="resolved">已解决</option><option value="converted" disabled>已转任务</option><option value="archived">已归档</option></select></label>
+          <label class="field"><span class="field-label">等级</span><select class="select" id="issueDetailSeverity"><option value="low">较低</option><option value="medium">一般</option><option value="high">重要</option><option value="blocking">阻塞</option></select></label>
+          <label class="field"><span class="field-label">标签</span><input class="input" id="issueDetailTags" list="issueTagSuggestions" placeholder="多个标签用逗号分隔"></label>
+          <label class="field"><span class="field-label">所属项目</span><select class="select" id="issueDetailProject"><option value="">未分组</option></select></label>
+          <label class="field"><span class="field-label">下次跟进</span><input class="input" id="issueDetailFollowUp" type="datetime-local"></label>
+        </div>
+      </section>
+      <section class="issue-detail-section">
+        <div class="issue-detail-section-header"><div><h3>处理过程</h3><p>按时间记录调查、尝试和最新进展</p></div></div>
+        <form class="issue-progress-form" id="issueProgressForm"><textarea class="textarea" id="issueProgressContent" rows="2" placeholder="追加一条处理进展…" required></textarea><button class="btn btn-primary btn-sm" type="submit">添加进展</button></form>
+        <div class="issue-timeline" id="issueTimeline"></div>
+        <div class="issue-detail-empty" id="issueTimelineEmpty">还没有处理进展。</div>
+      </section>
+      <section class="issue-detail-section">
+        <div class="issue-detail-section-header"><div><h3>截图与附件</h3><p>支持粘贴图片、上传文件或添加链接，单个文件最大 8MB</p></div><label class="btn btn-sm file-picker-button">＋ 上传文件<input id="issueFiles" type="file" multiple hidden></label></div>
+        <div class="image-paste-zone" id="issueImagePasteZone" tabindex="0"><span class="image-paste-icon">▧</span><span><strong>直接粘贴截图</strong><small>在此弹窗内按 Ctrl+V</small></span><kbd>Ctrl V</kbd></div>
+        <div class="attachment-list" id="issueAttachmentList"></div>
+        <div class="issue-detail-empty" id="issueAttachmentEmpty">还没有附件。</div>
+        <form class="link-add-form" id="issueLinkForm"><input class="input" id="issueLinkName" maxlength="240" placeholder="链接名称" required><input class="input" id="issueLinkUrl" type="url" placeholder="https://…" required><button class="btn btn-sm" type="submit">添加链接</button></form>
+      </section>
+      <section class="issue-detail-section">
+        <div class="issue-detail-section-header"><div><h3>关联任务</h3><p>关联已有任务，不会改变问题状态</p></div></div>
+        <form class="issue-task-link-form" id="issueTaskLinkForm"><select class="select" id="issueTaskLinkSelect" required><option value="">选择现有任务</option></select><button class="btn btn-sm" type="submit">关联任务</button></form>
+        <div class="issue-linked-tasks" id="issueLinkedTasks"></div>
+        <div class="issue-detail-empty" id="issueLinkedTasksEmpty">还没有关联任务。</div>
+      </section>
+      <section class="issue-detail-section">
+        <div class="issue-detail-section-header"><div><h3>解决方案与结论</h3><p>问题解决后记录原因、方案和最终结果</p></div></div>
+        <textarea class="textarea" id="issueSolution" rows="5" maxlength="10000" placeholder="记录根因、采用的解决方式和最终结论…"></textarea>
+      </section>
+      <section class="issue-detail-section issue-ai-section">
+        <div class="issue-detail-section-header"><div><h3>✦ AI 辅助分析</h3><p>分析可能原因和处理方向，但不会自动创建任务</p></div><button class="btn btn-primary btn-sm" id="analyzeIssue" type="button">开始分析</button></div>
+        <div class="issue-ai-result" id="issueAiResult"><p>尚未生成分析。</p></div>
+      </section>
+    </div>
+    <footer class="modal-footer"><span class="resource-save-status" id="issueDetailSaveStatus"></span><button class="btn" id="issueDetailConvert" type="button">转为任务</button><button class="btn btn-primary" id="issueDetailDone" type="button">保存并完成</button></footer>
+  </section>
+</div>
+<div class="modal-backdrop" id="projectTaskModal" hidden>
+  <section class="modal project-task-modal" role="dialog" aria-modal="true" aria-labelledby="projectTaskModalTitle">
+    <header class="modal-header"><div><h2 class="modal-title" id="projectTaskModalTitle">向项目添加任务</h2><p class="modal-subtitle">按标签快捷选择，或直接勾选需要加入的任务；任务可从其他项目移动过来。</p></div><button class="icon-btn icon-btn-sm modal-close" data-close-project-tasks aria-label="关闭">×</button></header>
+    <div class="project-task-picker-toolbar">
+      <label class="project-task-search"><span>⌕</span><input class="input" id="projectTaskSearch" type="search" placeholder="搜索任务、说明、标签或当前项目…"></label>
+      <select class="select" id="projectTaskTag"><option value="">全部标签</option></select>
+      <button class="btn btn-sm" id="selectProjectTagTasks" type="button">全选当前结果</button>
+      <button class="btn btn-sm" id="clearProjectTaskSelection" type="button">清空选择</button>
+    </div>
+    <div class="project-task-picker-list" id="projectTaskPickerList"></div>
+    <div class="summary-empty project-task-picker-empty" id="projectTaskPickerEmpty" hidden>没有可加入的匹配任务。</div>
+    <footer class="modal-footer"><span class="project-task-selected-count" id="projectTaskSelectedCount">已选择 0 项</span><button class="btn" type="button" data-close-project-tasks>取消</button><button class="btn btn-primary" id="assignProjectTasks" type="button" disabled>添加到项目</button></footer>
+  </section>
+</div>
+<div class="modal-backdrop command-palette-backdrop" id="commandPaletteModal" hidden>
+  <section class="modal command-palette" role="dialog" aria-modal="true" aria-labelledby="commandPaletteTitle">
+    <header class="command-palette-search"><span>⌕</span><input id="commandSearch" type="search" placeholder="搜索操作、页面或任务…" autocomplete="off"><kbd>Esc</kbd></header>
+    <div class="command-palette-heading"><h2 id="commandPaletteTitle">快捷操作</h2><span>↑ ↓ 选择 · Enter 执行</span></div>
+    <div class="command-list" id="commandList"></div>
+    <div class="summary-empty" id="commandEmpty" hidden>没有匹配的操作。</div>
+  </section>
+</div>
+<div class="modal-backdrop image-preview-backdrop" id="imagePreviewModal" hidden>
+  <section class="modal image-preview-modal" role="dialog" aria-modal="true" aria-labelledby="imagePreviewTitle">
+    <header class="modal-header">
+      <div><h2 class="modal-title" id="imagePreviewTitle">图片预览</h2><p class="modal-subtitle">图片在应用内查看，不会打开新页面</p></div>
+      <button class="btn btn-sm" id="imagePreviewZoom" type="button">原始尺寸</button>
+      <button class="icon-btn icon-btn-sm modal-close" data-close-image-preview aria-label="关闭图片预览">×</button>
+    </header>
+    <div class="image-preview-stage" id="imagePreviewStage"><img id="imagePreviewImage" alt=""></div>
+  </section>
+</div>
 <datalist id="tagSuggestions"></datalist>
+<datalist id="issueTagSuggestions"></datalist>
 <div class="toast-region" id="toasts" aria-live="polite"></div>
 <script src="/static/app.js"></script>
 </body>
