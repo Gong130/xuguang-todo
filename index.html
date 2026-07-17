@@ -22,8 +22,11 @@
           <li><button class="nav-item" data-view="history"><span>●</span>完成记录<span class="count" id="doneCount">0</span></button></li>
           <li><button class="nav-item" data-view="issues"><span>◇</span>问题记录<span class="count" id="issueNavCount">0</span></button></li>
           <li><button class="nav-item" data-view="summary"><span>▤</span>每日总结</button></li>
+          <li><button class="nav-item" data-view="periodReport"><span>▧</span>周期报告</button></li>
           <li><button class="nav-item" data-view="calendar"><span>▦</span>任务日历</button></li>
           <li><button class="nav-item" data-view="projects"><span>◆</span>项目中心<span class="count" id="projectNavCount">0</span></button></li>
+          <li><button class="nav-item" data-view="dashboard"><span>▥</span>数据仪表盘</button></li>
+          <li><button class="nav-item" data-view="recycle"><span>♲</span>回收站<span class="count" id="recycleCount">0</span></button></li>
         </ul>
       </section>
       <section class="nav-section">
@@ -64,7 +67,14 @@
         <input class="quick-add-input" id="quickTitle" maxlength="500" placeholder="例如：明天下午3点完成周报 #工作 高优先级 预计30分钟" aria-label="用自然语言添加任务" required>
         <button class="btn" id="quickManualButton" type="button"><span>＋</span><span class="btn-label">普通添加</span></button>
         <button class="btn btn-primary" id="quickAddButton" type="submit"><span>✦</span><span class="btn-label">智能添加</span></button>
-        <span class="quick-add-hint">按 Enter 使用智能识别；“普通添加”会把输入内容原样作为标题，不调用 AI</span>
+        <div class="quick-add-options">
+          <span class="quick-options-label">普通添加设置</span>
+          <label class="quick-option-field"><span>优先级</span><select class="select" id="quickPriority" aria-label="普通添加优先级"><option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option><option value="urgent">紧急</option></select></label>
+          <label class="quick-option-field quick-tag-history-field"><span>已有标签</span><select class="select" id="quickTagSelect" aria-label="选择已有标签"><option value="">选择标签…</option></select></label>
+          <label class="quick-option-field quick-new-tag-field"><span>新标签</span><input class="input" id="quickTags" list="tagSuggestions" placeholder="多个用逗号分隔"></label>
+          <div class="quick-selected-tags" id="quickSelectedTags" aria-label="已选择标签"></div>
+        </div>
+        <span class="quick-add-hint">按 Enter 使用智能识别；下方优先级和标签用于“普通添加”，标题会原样保存且不调用 AI</span>
       </form>
       <div class="toolbar">
         <div class="toolbar-group" role="group" aria-label="状态筛选">
@@ -238,6 +248,68 @@
       </div>
     </section>
 
+    <section class="page" id="periodReportView" hidden>
+      <div class="page-header">
+        <div><h1 class="page-title">周报与月报</h1><p class="page-subtitle">汇总任务详情、解决过程、计时、问题记录和已确认每日总结，沉淀阶段工作成果。</p></div>
+        <div class="period-report-controls">
+          <div class="view-switch" role="group" aria-label="报告周期"><button class="view-switch-btn is-active" data-report-type="week" type="button">自然周</button><button class="view-switch-btn" data-report-type="month" type="button">月份</button></div>
+          <input class="input" id="periodWeek" type="week" aria-label="选择自然周">
+          <input class="input" id="periodMonth" type="month" aria-label="选择月份" hidden>
+          <button class="btn btn-primary" id="generatePeriodReport" type="button">✦ 生成报告</button>
+        </div>
+      </div>
+      <div class="stats-grid period-report-stats">
+        <article class="stat-card"><div class="stat-label">完成事项</div><div class="stat-value" id="periodCompletedCount">0</div><div class="stat-hint" id="periodCompletedHint">主任务与子任务</div></article>
+        <article class="stat-card"><div class="stat-label">周期投入</div><div class="stat-value period-stat-compact" id="periodTime">0 分钟</div><div class="stat-hint">周期内已结束计时</div></article>
+        <article class="stat-card"><div class="stat-label">问题记录</div><div class="stat-value" id="periodIssueCount">0</div><div class="stat-hint" id="periodIssueHint">已解决 0 条</div></article>
+        <article class="stat-card"><div class="stat-label">每日总结</div><div class="stat-value" id="periodSummaryCount">0</div><div class="stat-hint">已确认记录</div></article>
+      </div>
+      <div class="period-report-layout">
+        <section class="agent-panel period-source-panel">
+          <div class="agent-panel-header"><div><h2 class="agent-panel-title" id="periodSourceTitle">周期数据</h2><p class="summary-card-subtitle" id="periodRange"></p></div></div>
+          <div class="period-source-groups" id="periodSourceGroups"></div>
+          <div class="summary-empty" id="periodSourceEmpty" hidden>这个周期还没有可汇总的内容。</div>
+        </section>
+        <section class="agent-panel period-ai-panel">
+          <div class="agent-panel-header"><div><h2 class="agent-panel-title">✦ AI 周期报告</h2><p class="summary-card-subtitle" id="periodReportUpdated">生成后会自动保存，重复生成将覆盖旧版本</p></div></div>
+          <div class="summary-ai period-ai-report" id="periodAiReport"><p>选择周期后，点击“生成报告”。</p></div>
+        </section>
+      </div>
+    </section>
+
+    <section class="page" id="dashboardView" hidden>
+      <div class="page-header"><div><h1 class="page-title">数据仪表盘</h1><p class="page-subtitle">从完成趋势、投入时间、项目进度与问题状态了解整体工作节奏。</p></div><button class="btn" id="refreshDashboard" type="button">↻ 刷新数据</button></div>
+      <div class="stats-grid dashboard-kpis">
+        <article class="stat-card"><div class="stat-label">待推进任务</div><div class="stat-value" id="dashboardOpenTasks">0</div><div class="stat-hint">不含完成和归档</div></article>
+        <article class="stat-card"><div class="stat-label">今日完成</div><div class="stat-value" id="dashboardTodayDone">0</div><div class="stat-hint">主任务完成数</div></article>
+        <article class="stat-card"><div class="stat-label">待解决问题</div><div class="stat-value" id="dashboardOpenIssues">0</div><div class="stat-hint">开放、调查与等待中</div></article>
+        <article class="stat-card"><div class="stat-label">累计专注</div><div class="stat-value dashboard-time" id="dashboardTime">0 分钟</div><div class="stat-hint">已结束计时合计</div></article>
+      </div>
+      <div class="dashboard-grid">
+        <section class="agent-panel dashboard-panel dashboard-wide"><div class="agent-panel-header"><div><h2 class="agent-panel-title">近 7 天完成趋势</h2><p class="summary-card-subtitle">包含完成的主任务和子任务</p></div></div><div class="trend-chart" id="dashboardTrend"></div></section>
+        <section class="agent-panel dashboard-panel"><div class="agent-panel-header"><h2 class="agent-panel-title">任务状态</h2></div><div class="metric-bars" id="dashboardStatus"></div></section>
+        <section class="agent-panel dashboard-panel"><div class="agent-panel-header"><h2 class="agent-panel-title">待办优先级</h2></div><div class="metric-bars" id="dashboardPriorities"></div></section>
+        <section class="agent-panel dashboard-panel dashboard-wide"><div class="agent-panel-header"><div><h2 class="agent-panel-title">项目进度</h2><p class="summary-card-subtitle">完成任务占项目全部任务的比例</p></div></div><div class="dashboard-projects" id="dashboardProjects"></div><div class="summary-empty" id="dashboardProjectsEmpty" hidden>还没有项目数据。</div></section>
+        <section class="agent-panel dashboard-panel"><div class="agent-panel-header"><h2 class="agent-panel-title">高频标签</h2></div><div class="dashboard-tags" id="dashboardTags"></div><div class="summary-empty" id="dashboardTagsEmpty" hidden>还没有标签数据。</div></section>
+        <section class="agent-panel dashboard-panel"><div class="agent-panel-header"><h2 class="agent-panel-title">预计用时参考</h2></div><div class="estimate-card"><strong id="dashboardEstimateRatio">—</strong><span id="dashboardEstimateHint">暂无可比较记录</span></div></section>
+      </div>
+    </section>
+
+    <section class="page" id="recycleView" hidden>
+      <div class="page-header"><div><h1 class="page-title">回收站</h1><p class="page-subtitle">删除的任务、问题和项目会完整保留，可恢复原有子任务、附件、计时和关联关系。</p></div><button class="btn btn-danger" id="emptyRecycleBin" type="button">清空回收站</button></div>
+      <div class="stats-grid recycle-stats">
+        <article class="stat-card"><div class="stat-label">全部记录</div><div class="stat-value" id="recycleTotal">0</div><div class="stat-hint">等待恢复或清理</div></article>
+        <article class="stat-card"><div class="stat-label">任务</div><div class="stat-value" id="recycleTaskCount">0</div><div class="stat-hint">保留完整任务资料</div></article>
+        <article class="stat-card"><div class="stat-label">问题</div><div class="stat-value" id="recycleIssueCount">0</div><div class="stat-hint">保留进展和方案</div></article>
+        <article class="stat-card"><div class="stat-label">项目</div><div class="stat-value" id="recycleProjectCount">0</div><div class="stat-hint">恢复后重新显示分组</div></article>
+      </div>
+      <section class="agent-panel recycle-panel">
+        <div class="agent-panel-header"><div><h2 class="agent-panel-title">已删除内容</h2><p class="summary-card-subtitle">彻底删除后无法恢复</p></div><select class="select recycle-filter" id="recycleFilter"><option value="all">全部类型</option><option value="task">仅任务</option><option value="issue">仅问题</option><option value="project">仅项目</option></select></div>
+        <div class="recycle-list" id="recycleList"></div>
+        <div class="summary-empty" id="recycleEmpty">回收站是空的。</div>
+      </section>
+    </section>
+
     <section class="page" id="agentsView" hidden>
       <div class="page-header"><div><h1 class="page-title">多 Agent 智能规划</h1><p class="page-subtitle">4 位专家结合现有任务并行思考，自动生成排期、标签、预计时间、子任务和完成标准。</p></div></div>
       <div class="agent-layout">
@@ -316,6 +388,11 @@
         <div class="attachment-list" id="attachmentList"></div>
         <div class="summary-empty" id="attachmentEmpty">还没有附件或链接。</div>
         <form class="link-add-form" id="linkAddForm"><input class="input" id="resourceLinkName" maxlength="240" placeholder="链接名称" required><input class="input" id="resourceLinkUrl" type="url" placeholder="https://…" required><button class="btn btn-sm" type="submit">添加链接</button></form>
+      </section>
+      <section class="resource-section task-activity-section">
+        <div class="resource-section-header"><div><h3>任务操作时间线</h3><p>自动记录任务修改、子任务、附件、计时和状态变化</p></div><button class="btn btn-sm" id="refreshTaskActivities" type="button">↻ 刷新</button></div>
+        <div class="task-activity-list" id="taskActivityList"></div>
+        <div class="summary-empty" id="taskActivityEmpty">还没有操作记录。</div>
       </section>
     </div>
     <footer class="modal-footer"><span class="resource-save-status" id="resourceSaveStatus"></span><button class="btn" type="button" data-close-resources>完成</button></footer>

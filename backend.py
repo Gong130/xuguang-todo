@@ -60,7 +60,8 @@ def init_db() -> None:
                 description TEXT NOT NULL DEFAULT '',
                 color TEXT NOT NULL DEFAULT '#6366f1',
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
             );
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
@@ -76,7 +77,8 @@ def init_db() -> None:
                 project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                completed_at TEXT
+                completed_at TEXT,
+                deleted_at TEXT
             );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -112,7 +114,8 @@ def init_db() -> None:
                 converted_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
                 resolved_at TEXT,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                deleted_at TEXT
             );
             CREATE TABLE IF NOT EXISTS daily_issue_updates (
                 id TEXT PRIMARY KEY,
@@ -175,6 +178,23 @@ def init_db() -> None:
                 url TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_activities (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                action TEXT NOT NULL,
+                content TEXT NOT NULL,
+                metadata TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS period_reports (
+                period_type TEXT NOT NULL,
+                period_key TEXT NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                ai_report TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(period_type,period_key)
+            );
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
             CREATE INDEX IF NOT EXISTS idx_tasks_due_date ON tasks(due_date);
             CREATE INDEX IF NOT EXISTS idx_tasks_completed_at ON tasks(completed_at);
@@ -194,6 +214,8 @@ def init_db() -> None:
             DROP INDEX IF EXISTS idx_one_active_timer;
             CREATE INDEX IF NOT EXISTS idx_active_timers ON time_entries(ended_at) WHERE ended_at IS NULL;
             CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id,created_at);
+            CREATE INDEX IF NOT EXISTS idx_task_activities_task ON task_activities(task_id,created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_period_reports_updated ON period_reports(updated_at DESC);
             """
         )
         existing_issue_columns = {row["name"] for row in conn.execute("PRAGMA table_info(daily_issues)")}
@@ -205,6 +227,7 @@ def init_db() -> None:
             "ai_analysis": "TEXT NOT NULL DEFAULT ''",
             "project_id": "TEXT REFERENCES projects(id) ON DELETE SET NULL",
             "resolved_at": "TEXT",
+            "deleted_at": "TEXT",
         }
         for column, declaration in issue_column_migrations.items():
             if column not in existing_issue_columns:
@@ -223,12 +246,20 @@ def init_db() -> None:
             conn.execute("ALTER TABLE tasks ADD COLUMN solution TEXT NOT NULL DEFAULT ''")
         if "project_id" not in existing_task_columns:
             conn.execute("ALTER TABLE tasks ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL")
+        if "deleted_at" not in existing_task_columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN deleted_at TEXT")
+        existing_project_columns = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
+        if "deleted_at" not in existing_project_columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN deleted_at TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id,status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_issues_project ON daily_issues(project_id,status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_deleted ON tasks(deleted_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_issues_deleted ON daily_issues(deleted_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_projects_deleted ON projects(deleted_at)")
         seeded = conn.execute("SELECT value FROM settings WHERE key='tag_library_initialized'").fetchone()
         if not seeded:
             stamp = now_iso()
-            for row in conn.execute("SELECT tags FROM tasks"):
+            for row in conn.execute("SELECT tags FROM tasks WHERE deleted_at IS NULL"):
                 try:
                     tags = json.loads(row["tags"] or "[]")
                 except json.JSONDecodeError:
@@ -290,7 +321,7 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
             f"WHERE task_id IN ({placeholders}) ORDER BY created_at", ids
         ).fetchall()
         project_rows = conn.execute(
-            f"SELECT * FROM projects WHERE id IN ({','.join('?' for _ in project_ids)})", project_ids
+            f"SELECT * FROM projects WHERE deleted_at IS NULL AND id IN ({','.join('?' for _ in project_ids)})", project_ids
         ).fetchall() if project_ids else []
     subtasks: dict[str, list[dict[str, Any]]] = {task_id: [] for task_id in ids}
     for row in sub_rows:
@@ -333,12 +364,87 @@ class APIError(Exception):
         self.message = message
 
 
+TASK_STATUS_NAMES = {"todo": "待处理", "doing": "进行中", "current": "当前进行", "done": "已完成", "archived": "已归档"}
+TASK_PRIORITY_NAMES = {"low": "低", "medium": "中", "high": "高", "urgent": "紧急"}
+
+
+def add_task_activity(task_id: str, action: str, content: str, metadata: dict[str, Any] | None = None,
+                      conn: sqlite3.Connection | None = None, created_at: str | None = None) -> None:
+    values = (
+        str(uuid.uuid4()), task_id, str(action)[:60], str(content).strip()[:2000],
+        json.dumps(metadata or {}, ensure_ascii=False), created_at or now_iso(),
+    )
+    sql = "INSERT INTO task_activities(id,task_id,action,content,metadata,created_at) VALUES(?,?,?,?,?,?)"
+    if conn is not None:
+        conn.execute(sql, values)
+        return
+    with db() as own_conn:
+        own_conn.execute(sql, values)
+
+
+def task_activity_data(task_id: str) -> list[dict[str, Any]]:
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone():
+            raise APIError(404, "任务不存在")
+        rows = conn.execute(
+            "SELECT * FROM task_activities WHERE task_id=? ORDER BY created_at DESC,rowid DESC LIMIT 300",
+            (task_id,),
+        ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["metadata"] = json.loads(item.get("metadata") or "{}")
+        except json.JSONDecodeError:
+            item["metadata"] = {}
+        result.append(item)
+    return result
+
+
+def task_change_description(before: dict[str, Any], changes: dict[str, Any]) -> tuple[str, str] | None:
+    descriptions: list[str] = []
+    changed_fields: list[str] = []
+    for field, value in changes.items():
+        if field in {"updated_at", "completed_at"} or before.get(field) == value:
+            continue
+        changed_fields.append(field)
+        if field == "status":
+            descriptions.append(f"状态：{TASK_STATUS_NAMES.get(before.get(field), before.get(field))} → {TASK_STATUS_NAMES.get(value, value)}")
+        elif field == "priority":
+            descriptions.append(f"优先级：{TASK_PRIORITY_NAMES.get(before.get(field), before.get(field))} → {TASK_PRIORITY_NAMES.get(value, value)}")
+        elif field == "title":
+            descriptions.append(f"标题更新为“{value}”")
+        elif field == "description":
+            descriptions.append("更新了任务说明")
+        elif field == "solution":
+            descriptions.append("更新了解决方案或解决过程")
+        elif field == "due_date":
+            descriptions.append(f"截止时间调整为 {value or '未设置'}")
+        elif field == "estimated_minutes":
+            descriptions.append(f"预计用时调整为 {value or 0} 分钟")
+        elif field == "tags":
+            try:
+                labels = json.loads(value or "[]")
+            except (json.JSONDecodeError, TypeError):
+                labels = []
+            descriptions.append("标签更新为 " + ("、".join(f"#{tag}" for tag in labels) or "无标签"))
+        elif field == "project_id":
+            descriptions.append("调整了所属项目")
+        elif field == "ai_notes":
+            descriptions.append("更新了 AI 备注")
+    if not descriptions:
+        return None
+    action = ("status_changed" if changed_fields == ["status"] else
+              "priority_changed" if changed_fields == ["priority"] else "updated")
+    return action, "；".join(descriptions)
+
+
 def normalize_project_id(value: Any) -> str | None:
     project_id = str(value or "").strip()
     if not project_id:
         return None
     with db() as conn:
-        exists = conn.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+        exists = conn.execute("SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL", (project_id,)).fetchone()
     if not exists:
         raise APIError(400, "所选项目不存在")
     return project_id
@@ -390,7 +496,8 @@ def create_task_record(data: dict[str, Any]) -> dict[str, Any]:
              values["due_date"], values["tags"], values["estimated_minutes"], values["ai_notes"],
              values["project_id"], stamp, stamp, values["completed_at"]),
         )
-        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        add_task_activity(task_id, "created", "创建了任务", {"source": "manual_or_api"}, conn, stamp)
+        row = conn.execute("SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone()
     remember_tags(values["tags"])
     return enrich_tasks([row])[0]
 
@@ -614,7 +721,7 @@ def task_context() -> str:
     with db() as conn:
         rows = conn.execute(
             "SELECT title,description,solution,status,priority,due_date,estimated_minutes,tags FROM tasks "
-            "WHERE status NOT IN ('done','archived') ORDER BY due_date IS NULL,due_date LIMIT 60"
+            "WHERE deleted_at IS NULL AND status NOT IN ('done','archived') ORDER BY due_date IS NULL,due_date LIMIT 60"
         ).fetchall()
     tasks = []
     for row in rows:
@@ -747,31 +854,34 @@ def insert_generated_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 BACKUP_TABLES: dict[str, tuple[str, ...]] = {
-    "projects": ("id", "name", "description", "color", "created_at", "updated_at"),
+    "projects": ("id", "name", "description", "color", "created_at", "updated_at", "deleted_at"),
     "tasks": ("id", "title", "description", "solution", "status", "priority", "due_date", "tags", "estimated_minutes",
-              "ai_notes", "project_id", "created_at", "updated_at", "completed_at"),
+              "ai_notes", "project_id", "created_at", "updated_at", "completed_at", "deleted_at"),
     "subtasks": ("id", "task_id", "title", "is_completed", "position", "created_at", "updated_at", "completed_at"),
     "time_entries": ("id", "task_id", "started_at", "ended_at", "duration_seconds"),
     "task_notes": ("task_id", "content", "updated_at"),
     "attachments": ("id", "task_id", "kind", "name", "mime_type", "size", "content_base64", "url", "created_at"),
+    "task_activities": ("id", "task_id", "action", "content", "metadata", "created_at"),
     "daily_summaries": ("summary_date", "manual_notes", "tomorrow_plan", "ai_summary", "updated_at",
                         "confirmed_manual_notes", "confirmed_ai_summary", "confirmed_at"),
     "daily_issues": ("id", "summary_date", "content", "status", "severity", "tags", "follow_up_at",
-                     "solution", "ai_analysis", "project_id", "converted_task_id", "resolved_at", "created_at", "updated_at"),
+                     "solution", "ai_analysis", "project_id", "converted_task_id", "resolved_at", "created_at", "updated_at", "deleted_at"),
     "daily_issue_updates": ("id", "issue_id", "content", "created_at"),
     "daily_issue_attachments": ("id", "issue_id", "kind", "name", "mime_type", "size",
                                 "content_base64", "url", "created_at"),
     "daily_issue_task_links": ("issue_id", "task_id", "created_at"),
+    "period_reports": ("period_type", "period_key", "start_date", "end_date", "ai_report", "updated_at"),
     "tag_library": ("name", "created_at", "last_used_at"),
     "ai_runs": ("id", "objective", "result", "created_at"),
 }
 
 BACKUP_DEFAULTS: dict[str, dict[str, Any]] = {
-    "tasks": {"solution": "", "project_id": None},
+    "projects": {"deleted_at": None},
+    "tasks": {"solution": "", "project_id": None, "deleted_at": None},
     "daily_summaries": {"confirmed_manual_notes": "", "confirmed_ai_summary": "", "confirmed_at": None},
     "daily_issues": {
         "severity": "medium", "tags": "[]", "follow_up_at": None, "solution": "",
-        "ai_analysis": "", "project_id": None, "resolved_at": None,
+        "ai_analysis": "", "project_id": None, "resolved_at": None, "deleted_at": None,
     },
 }
 
@@ -808,7 +918,7 @@ def restore_backup(payload: dict[str, Any]) -> dict[str, Any]:
             with db() as conn:
                 for table in ("daily_issue_attachments", "daily_issue_updates", "daily_issue_task_links",
                               "daily_issues", "attachments", "task_notes", "time_entries", "subtasks",
-                              "tasks", "daily_summaries", "tag_library", "ai_runs", "projects"):
+                              "task_activities", "tasks", "daily_summaries", "period_reports", "tag_library", "ai_runs", "projects"):
                     conn.execute(f"DELETE FROM {table}")
                 for table, columns in BACKUP_TABLES.items():
                     rows = data.get(table, [])
@@ -849,7 +959,18 @@ def batch_change_tasks(payload: dict[str, Any]) -> dict[str, Any]:
     if action == "delete":
         placeholders = ",".join("?" for _ in task_ids)
         with db() as conn:
-            cur = conn.execute(f"DELETE FROM tasks WHERE id IN ({placeholders})", task_ids)
+            stamp = now_iso()
+            conn.execute(
+                f"UPDATE time_entries SET ended_at=?,duration_seconds=MAX(1,CAST((julianday(?) - julianday(started_at))*86400 AS INTEGER)) "
+                f"WHERE task_id IN ({placeholders}) AND ended_at IS NULL", (stamp, stamp, *task_ids)
+            )
+            cur = conn.execute(
+                f"UPDATE tasks SET deleted_at=?,updated_at=? WHERE id IN ({placeholders}) AND deleted_at IS NULL",
+                (stamp, stamp, *task_ids),
+            )
+            for task_id in task_ids:
+                if conn.execute("SELECT 1 FROM tasks WHERE id=? AND deleted_at=?", (task_id, stamp)).fetchone():
+                    add_task_activity(task_id, "deleted", "任务被移入回收站", conn=conn, created_at=stamp)
         return {"ok": True, "deleted": cur.rowcount, "tasks": []}
     if action != "update":
         raise APIError(400, "不支持的批量操作")
@@ -870,7 +991,7 @@ def batch_change_tasks(payload: dict[str, Any]) -> dict[str, Any]:
     placeholders = ",".join("?" for _ in task_ids)
     with LOCK:
         with db() as conn:
-            rows = conn.execute(f"SELECT * FROM tasks WHERE id IN ({placeholders})", task_ids).fetchall()
+            rows = conn.execute(f"SELECT * FROM tasks WHERE deleted_at IS NULL AND id IN ({placeholders})", task_ids).fetchall()
             found = {row["id"] for row in rows}
             for row in rows:
                 item_changes = dict(changes)
@@ -896,7 +1017,10 @@ def batch_change_tasks(payload: dict[str, Any]) -> dict[str, Any]:
                 item_changes["updated_at"] = stamp
                 assignments = ",".join(f"{key}=?" for key in item_changes)
                 conn.execute(f"UPDATE tasks SET {assignments} WHERE id=?", (*item_changes.values(), row["id"]))
-            updated_rows = conn.execute(f"SELECT * FROM tasks WHERE id IN ({placeholders})", task_ids).fetchall()
+                activity = task_change_description(dict(row), item_changes)
+                if activity:
+                    add_task_activity(row["id"], activity[0], "批量操作：" + activity[1], conn=conn, created_at=stamp)
+            updated_rows = conn.execute(f"SELECT * FROM tasks WHERE deleted_at IS NULL AND id IN ({placeholders})", task_ids).fetchall()
     if add_tags:
         remember_tags(json.dumps(add_tags, ensure_ascii=False))
     return {"ok": True, "updated": len(found), "tasks": enrich_tasks(list(updated_rows))}
@@ -906,13 +1030,16 @@ def save_task_notes(task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     content = str(payload.get("content", "")).strip()[:100_000]
     stamp = now_iso()
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone():
             raise APIError(404, "任务不存在")
+        previous = conn.execute("SELECT content FROM task_notes WHERE task_id=?", (task_id,)).fetchone()
         conn.execute(
             "INSERT INTO task_notes(task_id,content,updated_at) VALUES(?,?,?) "
             "ON CONFLICT(task_id) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at",
             (task_id, content, stamp),
         )
+        if not previous or previous["content"] != content:
+            add_task_activity(task_id, "notes_updated", "更新了任务长笔记", conn=conn, created_at=stamp)
     return enriched_task_by_id(task_id)
 
 
@@ -946,23 +1073,28 @@ def create_attachment(task_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             raise APIError(400, "链接必须以 http:// 或 https:// 开头")
     attachment_id, stamp = str(uuid.uuid4()), now_iso()
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone():
             raise APIError(404, "任务不存在")
         conn.execute(
             "INSERT INTO attachments(id,task_id,kind,name,mime_type,size,content_base64,url,created_at) "
             "VALUES(?,?,?,?,?,?,?,?,?)",
             (attachment_id, task_id, kind, name, mime_type, size, content_base64, url, stamp),
         )
+        add_task_activity(
+            task_id, "attachment_added", f"添加了{'链接' if kind == 'link' else '附件'}“{name}”",
+            {"attachment_id": attachment_id, "kind": kind}, conn, stamp,
+        )
     return enriched_task_by_id(task_id)
 
 
 def delete_attachment(attachment_id: str) -> dict[str, Any]:
     with db() as conn:
-        row = conn.execute("SELECT task_id FROM attachments WHERE id=?", (attachment_id,)).fetchone()
+        row = conn.execute("SELECT task_id,name,kind FROM attachments WHERE id=?", (attachment_id,)).fetchone()
         if not row:
             raise APIError(404, "附件不存在")
         conn.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
         task_id = row["task_id"]
+        add_task_activity(task_id, "attachment_deleted", f"删除了{'链接' if row['kind'] == 'link' else '附件'}“{row['name']}”", conn=conn)
     return enriched_task_by_id(task_id)
 
 
@@ -1072,10 +1204,10 @@ def enrich_daily_issues(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[
         ).fetchall()
         links = conn.execute(
             f"SELECT l.issue_id,l.task_id,l.created_at,t.title,t.status,t.priority FROM daily_issue_task_links l "
-            f"JOIN tasks t ON t.id=l.task_id WHERE l.issue_id IN ({placeholders}) ORDER BY l.created_at DESC", ids
+            f"JOIN tasks t ON t.id=l.task_id WHERE t.deleted_at IS NULL AND l.issue_id IN ({placeholders}) ORDER BY l.created_at DESC", ids
         ).fetchall()
         project_rows = conn.execute(
-            f"SELECT * FROM projects WHERE id IN ({','.join('?' for _ in project_ids)})", project_ids
+            f"SELECT * FROM projects WHERE deleted_at IS NULL AND id IN ({','.join('?' for _ in project_ids)})", project_ids
         ).fetchall() if project_ids else []
     by_id = {item["id"]: item for item in items}
     projects = {row["id"]: dict(row) for row in project_rows}
@@ -1092,7 +1224,7 @@ def enrich_daily_issues(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[
 
 def enriched_daily_issue_by_id(issue_id: str) -> dict[str, Any]:
     with db() as conn:
-        row = conn.execute("SELECT * FROM daily_issues WHERE id=?", (issue_id,)).fetchone()
+        row = conn.execute("SELECT * FROM daily_issues WHERE id=? AND deleted_at IS NULL", (issue_id,)).fetchone()
     if not row:
         raise APIError(404, "问题记录不存在")
     return enrich_daily_issues([row])[0]
@@ -1103,7 +1235,7 @@ def daily_issues_data(summary_date: str) -> list[dict[str, Any]]:
     summary_date = validate_summary_date(summary_date)
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM daily_issues WHERE status NOT IN ('resolved','archived') OR summary_date=? "
+            "SELECT * FROM daily_issues WHERE deleted_at IS NULL AND (status NOT IN ('resolved','archived') OR summary_date=?) "
             "ORDER BY summary_date DESC,created_at DESC", (summary_date,),
         ).fetchall()
     return enrich_daily_issues(list(rows))
@@ -1112,7 +1244,7 @@ def daily_issues_data(summary_date: str) -> list[dict[str, Any]]:
 def all_daily_issues(status: str = "all") -> list[dict[str, Any]]:
     if status != "all" and status not in VALID_ISSUE_STATUS:
         raise APIError(400, "问题状态筛选无效")
-    where, params = ("", ()) if status == "all" else ("WHERE status=?", (status,))
+    where, params = ("WHERE deleted_at IS NULL", ()) if status == "all" else ("WHERE deleted_at IS NULL AND status=?", (status,))
     with db() as conn:
         rows = conn.execute(
             f"SELECT * FROM daily_issues {where} "
@@ -1147,7 +1279,7 @@ def create_daily_issue(payload: dict[str, Any]) -> dict[str, Any]:
 
 def update_daily_issue(issue_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     with db() as conn:
-        current = conn.execute("SELECT * FROM daily_issues WHERE id=?", (issue_id,)).fetchone()
+        current = conn.execute("SELECT * FROM daily_issues WHERE id=? AND deleted_at IS NULL", (issue_id,)).fetchone()
         if not current:
             raise APIError(404, "问题记录不存在")
         changes: dict[str, Any] = {}
@@ -1189,8 +1321,12 @@ def update_daily_issue(issue_id: str, payload: dict[str, Any]) -> dict[str, Any]
 
 
 def delete_daily_issue(issue_id: str) -> dict[str, Any]:
+    stamp = now_iso()
     with db() as conn:
-        cur = conn.execute("DELETE FROM daily_issues WHERE id=?", (issue_id,))
+        cur = conn.execute(
+            "UPDATE daily_issues SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL",
+            (stamp, stamp, issue_id),
+        )
     if not cur.rowcount:
         raise APIError(404, "问题记录不存在")
     return {"ok": True}
@@ -1202,7 +1338,7 @@ def add_daily_issue_update(issue_id: str, payload: dict[str, Any]) -> dict[str, 
         raise APIError(400, "请输入处理进展")
     stamp, update_id = now_iso(), str(uuid.uuid4())
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=?", (issue_id,)).fetchone():
+        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=? AND deleted_at IS NULL", (issue_id,)).fetchone():
             raise APIError(404, "问题记录不存在")
         conn.execute("INSERT INTO daily_issue_updates(id,issue_id,content,created_at) VALUES(?,?,?,?)",
                      (update_id, issue_id, content, stamp))
@@ -1250,7 +1386,7 @@ def create_daily_issue_attachment(issue_id: str, payload: dict[str, Any]) -> dic
             raise APIError(400, "链接必须以 http:// 或 https:// 开头")
     attachment_id, stamp = str(uuid.uuid4()), now_iso()
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=?", (issue_id,)).fetchone():
+        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=? AND deleted_at IS NULL", (issue_id,)).fetchone():
             raise APIError(404, "问题记录不存在")
         conn.execute(
             "INSERT INTO daily_issue_attachments(id,issue_id,kind,name,mime_type,size,content_base64,url,created_at) "
@@ -1290,9 +1426,9 @@ def link_daily_issue_task(issue_id: str, payload: dict[str, Any]) -> dict[str, A
     if not task_id:
         raise APIError(400, "请选择关联任务")
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=?", (issue_id,)).fetchone():
+        if not conn.execute("SELECT 1 FROM daily_issues WHERE id=? AND deleted_at IS NULL", (issue_id,)).fetchone():
             raise APIError(404, "问题记录不存在")
-        if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone():
             raise APIError(404, "关联任务不存在")
         conn.execute("INSERT OR IGNORE INTO daily_issue_task_links(issue_id,task_id,created_at) VALUES(?,?,?)",
                      (issue_id, task_id, now_iso()))
@@ -1353,11 +1489,11 @@ def convert_daily_issue_to_task(issue_id: str) -> dict[str, Any]:
     """Create a task only after an explicit conversion request from the user."""
     with LOCK:
         with db() as conn:
-            issue = conn.execute("SELECT * FROM daily_issues WHERE id=?", (issue_id,)).fetchone()
+            issue = conn.execute("SELECT * FROM daily_issues WHERE id=? AND deleted_at IS NULL", (issue_id,)).fetchone()
             if not issue:
                 raise APIError(404, "问题记录不存在")
             existing_id = issue["converted_task_id"]
-            existing = conn.execute("SELECT * FROM tasks WHERE id=?", (existing_id,)).fetchone() if existing_id else None
+            existing = conn.execute("SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL", (existing_id,)).fetchone() if existing_id else None
         if existing:
             return {"issue": enriched_daily_issue_by_id(issue_id), "task": enrich_tasks([existing])[0], "created": False}
         content = str(issue["content"]).strip()
@@ -1393,7 +1529,11 @@ def batch_daily_issues(payload: dict[str, Any]) -> dict[str, Any]:
     if action == "delete":
         placeholders = ",".join("?" for _ in ids)
         with db() as conn:
-            cur = conn.execute(f"DELETE FROM daily_issues WHERE id IN ({placeholders})", ids)
+            stamp = now_iso()
+            cur = conn.execute(
+                f"UPDATE daily_issues SET deleted_at=?,updated_at=? WHERE id IN ({placeholders}) AND deleted_at IS NULL",
+                (stamp, stamp, *ids),
+            )
         return {"deleted": cur.rowcount, "updated": 0, "converted": 0, "tasks": []}
     if action == "convert":
         tasks = []
@@ -1457,7 +1597,7 @@ def daily_summary_data(summary_date: str) -> dict[str, Any]:
     summary_date = validate_summary_date(summary_date)
     with db() as conn:
         tasks = conn.execute(
-            "SELECT * FROM tasks WHERE status='done' AND substr(completed_at,1,10)=? "
+            "SELECT * FROM tasks WHERE deleted_at IS NULL AND status='done' AND substr(completed_at,1,10)=? "
             "ORDER BY completed_at DESC",
             (summary_date,),
         ).fetchall()
@@ -1465,15 +1605,15 @@ def daily_summary_data(summary_date: str) -> dict[str, Any]:
             "SELECT s.*,t.title AS parent_task_title,t.priority AS parent_priority,"
             "t.tags AS parent_tags,t.project_id,p.name AS project_name,p.color AS project_color "
             "FROM subtasks s JOIN tasks t ON t.id=s.task_id "
-            "LEFT JOIN projects p ON p.id=t.project_id "
-            "WHERE s.is_completed=1 AND substr(s.completed_at,1,10)=? "
+            "LEFT JOIN projects p ON p.id=t.project_id AND p.deleted_at IS NULL "
+            "WHERE t.deleted_at IS NULL AND s.is_completed=1 AND substr(s.completed_at,1,10)=? "
             "ORDER BY s.completed_at DESC",
             (summary_date,),
         ).fetchall()
         saved = conn.execute(
             "SELECT * FROM daily_summaries WHERE summary_date=?", (summary_date,)
         ).fetchone()
-    items = [task_dict(row) for row in tasks]
+    items = enrich_tasks(list(tasks))
     subtask_items = []
     for row in subtasks:
         item = dict(row)
@@ -1561,9 +1701,23 @@ def save_daily_summary(data: dict[str, Any]) -> dict[str, Any]:
         if not current["tasks"] and not current["subtasks"] and not notes and not today_issues:
             raise APIError(400, "当天还没有已完成任务或子任务、补充记录或问题记录，暂时无法生成总结")
         task_snapshot = [{
-            "title": task["title"], "description": task["description"],
-            "priority": task["priority"], "tags": task["tags"],
-            "estimated_minutes": task["estimated_minutes"],
+            "title": task["title"],
+            "description": task.get("description") or "",
+            "solution_or_process": task.get("solution") or "",
+            "notes": task.get("notes") or "",
+            "ai_notes": task.get("ai_notes") or "",
+            "priority": task["priority"],
+            "tags": task["tags"],
+            "project": task.get("project", {}).get("name") if task.get("project") else None,
+            "estimated_minutes": task.get("estimated_minutes"),
+            "actual_minutes": round(int(task.get("actual_seconds") or 0) / 60, 1),
+            "completed_at": task.get("completed_at"),
+            "subtasks": [{
+                "title": child.get("title"),
+                "completed": bool(child.get("is_completed")),
+                "completed_at": child.get("completed_at"),
+            } for child in task.get("subtasks", [])],
+            "attachments": [attachment.get("name") for attachment in task.get("attachments", [])],
         } for task in current["tasks"]]
         subtask_snapshot = [{
             "title": subtask["title"],
@@ -1579,6 +1733,9 @@ def save_daily_summary(data: dict[str, Any]) -> dict[str, Any]:
                 "content": (
                     "你是严谨、务实的今日工作总结助手。只总结指定日期当天已经完成的内容，"
                     "已完成的主任务和子任务都属于当天成果，子任务需结合所属主任务准确表述。"
+                    "必须综合读取每个任务的详细描述、任务笔记、解决方案或解决过程、AI 备注、"
+                    "子任务、附件名称以及预计和实际用时；其中 solution_or_process 是用户填写的实际解决过程，"
+                    "应优先用于准确描述做法、关键步骤和结果，但不要逐字段机械复述。"
                     "不要评价表现好坏，不写改进建议，不写明日计划，也不要扩展到其他日期。"
                     "返回严格 JSON，不要 Markdown，结构必须为："
                     "{outline:string[],details:string}。outline 用 3-7 条简短要点概括今日完成成果；"
@@ -1633,9 +1790,184 @@ def save_daily_summary(data: dict[str, Any]) -> dict[str, Any]:
     return daily_summary_data(summary_date)
 
 
+def period_bounds(period_type: str, period_key: str) -> tuple[str, str, str]:
+    period_type = str(period_type or "").strip()
+    period_key = str(period_key or "").strip()
+    if period_type == "week":
+        match = re.fullmatch(r"(\d{4})-W(\d{2})", period_key)
+        if not match:
+            raise APIError(400, "周格式必须为 YYYY-Www")
+        try:
+            start = datetime.fromisocalendar(int(match.group(1)), int(match.group(2)), 1)
+        except ValueError as exc:
+            raise APIError(400, "所选自然周无效") from exc
+        end = start + timedelta(days=6)
+        label = f"{start.strftime('%Y年%m月%d日')}—{end.strftime('%m月%d日')}"
+    elif period_type == "month":
+        try:
+            start = datetime.strptime(period_key, "%Y-%m")
+        except ValueError as exc:
+            raise APIError(400, "月份格式必须为 YYYY-MM") from exc
+        if start.strftime("%Y-%m") != period_key:
+            raise APIError(400, "所选月份无效")
+        next_month = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        end = next_month - timedelta(days=1)
+        label = start.strftime("%Y年%m月")
+    else:
+        raise APIError(400, "报告类型必须为 week 或 month")
+    return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"), label
+
+
+def period_report_data(period_type: str, period_key: str) -> dict[str, Any]:
+    start_date, end_date, label = period_bounds(period_type, period_key)
+    with db() as conn:
+        task_rows = conn.execute(
+            "SELECT * FROM tasks WHERE deleted_at IS NULL AND status='done' "
+            "AND substr(completed_at,1,10) BETWEEN ? AND ? ORDER BY completed_at DESC LIMIT 300",
+            (start_date, end_date),
+        ).fetchall()
+        subtask_rows = conn.execute(
+            "SELECT s.*,t.title AS parent_task_title,t.description AS parent_description,t.solution AS parent_solution,"
+            "t.priority AS parent_priority,t.tags AS parent_tags,t.project_id,p.name AS project_name "
+            "FROM subtasks s JOIN tasks t ON t.id=s.task_id "
+            "LEFT JOIN projects p ON p.id=t.project_id AND p.deleted_at IS NULL "
+            "WHERE t.deleted_at IS NULL AND s.is_completed=1 AND substr(s.completed_at,1,10) BETWEEN ? AND ? "
+            "ORDER BY s.completed_at DESC LIMIT 600",
+            (start_date, end_date),
+        ).fetchall()
+        summary_rows = conn.execute(
+            "SELECT * FROM daily_summaries WHERE confirmed_at IS NOT NULL AND summary_date BETWEEN ? AND ? "
+            "ORDER BY summary_date LIMIT 62", (start_date, end_date),
+        ).fetchall()
+        issue_rows = conn.execute(
+            "SELECT * FROM daily_issues WHERE deleted_at IS NULL AND (summary_date BETWEEN ? AND ? "
+            "OR substr(resolved_at,1,10) BETWEEN ? AND ?) ORDER BY summary_date,created_at LIMIT 300",
+            (start_date, end_date, start_date, end_date),
+        ).fetchall()
+        time_rows = conn.execute(
+            "SELECT e.task_id,t.title,t.status,SUM(e.duration_seconds) AS seconds "
+            "FROM time_entries e JOIN tasks t ON t.id=e.task_id "
+            "WHERE t.deleted_at IS NULL AND e.ended_at IS NOT NULL AND substr(e.ended_at,1,10) BETWEEN ? AND ? "
+            "GROUP BY e.task_id,t.title,t.status ORDER BY seconds DESC LIMIT 300",
+            (start_date, end_date),
+        ).fetchall()
+        saved = conn.execute(
+            "SELECT * FROM period_reports WHERE period_type=? AND period_key=?", (period_type, period_key)
+        ).fetchone()
+
+    tasks = enrich_tasks(list(task_rows))
+    time_by_task = {row["task_id"]: int(row["seconds"] or 0) for row in time_rows}
+    for task in tasks:
+        task["period_actual_seconds"] = time_by_task.get(task["id"], 0)
+    subtasks = []
+    for row in subtask_rows:
+        item = dict(row)
+        item["is_completed"] = bool(item["is_completed"])
+        try:
+            item["parent_tags"] = json.loads(item.get("parent_tags") or "[]")
+        except json.JSONDecodeError:
+            item["parent_tags"] = []
+        subtasks.append(item)
+    summaries = []
+    for row in summary_rows:
+        structured = structured_daily_summary(row["confirmed_ai_summary"])
+        summaries.append({
+            "date": row["summary_date"], "manual_notes": row["confirmed_manual_notes"],
+            "outline": structured["outline"], "details": structured["details"],
+        })
+    issues = enrich_daily_issues(list(issue_rows))
+    ai_report = saved["ai_report"] if saved else ""
+    structured = structured_daily_summary(ai_report)
+    total_seconds = sum(int(row["seconds"] or 0) for row in time_rows)
+    resolved_issues = sum(1 for issue in issues if issue["status"] in {"resolved", "converted", "archived"})
+    return {
+        "type": period_type, "key": period_key, "label": label,
+        "start_date": start_date, "end_date": end_date,
+        "tasks": tasks, "subtasks": subtasks, "summaries": summaries, "issues": issues,
+        "time_entries": [dict(row) for row in time_rows],
+        "stats": {
+            "completed_tasks": len(tasks), "completed_subtasks": len(subtasks),
+            "completed_items": len(tasks) + len(subtasks), "total_seconds": total_seconds,
+            "issue_count": len(issues), "resolved_issues": resolved_issues,
+            "summary_count": len(summaries),
+        },
+        "ai_report": ai_report, "ai_outline": structured["outline"], "ai_details": structured["details"],
+        "updated_at": saved["updated_at"] if saved else None,
+    }
+
+
+def save_period_report(data: dict[str, Any]) -> dict[str, Any]:
+    period_type = str(data.get("type", "week"))
+    period_key = str(data.get("key", ""))
+    current = period_report_data(period_type, period_key)
+    if not data.get("generate_ai"):
+        return current
+    if not any((current["tasks"], current["subtasks"], current["summaries"], current["issues"], current["time_entries"])):
+        raise APIError(400, "所选周期还没有可用于生成报告的记录")
+    task_snapshot = [{
+        "title": task["title"], "description": task.get("description") or "",
+        "solution_or_process": task.get("solution") or "", "notes": task.get("notes") or "",
+        "ai_notes": task.get("ai_notes") or "", "priority": task["priority"], "tags": task["tags"],
+        "project": task.get("project", {}).get("name") if task.get("project") else None,
+        "estimated_minutes": task.get("estimated_minutes"),
+        "period_actual_minutes": round(int(task.get("period_actual_seconds") or 0) / 60, 1),
+        "completed_at": task.get("completed_at"),
+        "subtasks": [{"title": child["title"], "completed": child["is_completed"]}
+                     for child in task.get("subtasks", [])],
+        "attachments": [attachment["name"] for attachment in task.get("attachments", [])],
+    } for task in current["tasks"]]
+    issue_snapshot = [{
+        "content": issue["content"], "status": issue["status"], "severity": issue["severity"],
+        "solution": issue.get("solution") or "", "progress": [entry["content"] for entry in issue.get("updates", [])],
+        "project": issue.get("project", {}).get("name") if issue.get("project") else None,
+        "created_date": issue["summary_date"], "resolved_at": issue.get("resolved_at"),
+    } for issue in current["issues"]]
+    raw = deepseek_chat([
+        {"role": "system", "content": (
+            "你是严谨、务实的工作周期报告助手。根据给定自然周或月份内的真实记录生成报告，"
+            "必须综合任务详细描述、解决方案或解决过程、长笔记、子任务、附件、周期内计时、问题进展与解决方案，"
+            "以及已确认的每日总结。只写该周期发生的事实，不虚构，不写空泛表扬。"
+            "返回严格 JSON，不要 Markdown，结构为 {outline:string[],details:string}。"
+            "outline 用 4-10 条概括主要成果、关键处理过程、投入与问题状态；"
+            "details 用清晰分段详细说明完成成果、采用的解决方式、项目推进、时间投入和问题处理情况。"
+            "周报建议 600-1200 字，月报建议 900-1800 字；信息不足时按实际内容缩短。"
+        )},
+        {"role": "user", "content": json.dumps({
+            "period": {"type": period_type, "key": period_key, "label": current["label"],
+                       "start_date": current["start_date"], "end_date": current["end_date"]},
+            "stats": current["stats"], "completed_tasks": task_snapshot,
+            "completed_subtasks": [{
+                "title": item["title"], "parent_task": item["parent_task_title"],
+                "parent_description": item.get("parent_description") or "",
+                "parent_solution_or_process": item.get("parent_solution") or "",
+                "project": item.get("project_name"), "completed_at": item.get("completed_at"),
+            } for item in current["subtasks"]],
+            "confirmed_daily_summaries": current["summaries"], "issues": issue_snapshot,
+            "time_distribution": [{"task": row["title"], "status": row["status"],
+                                   "minutes": round(int(row["seconds"] or 0) / 60, 1)}
+                                  for row in current["time_entries"]],
+        }, ensure_ascii=False)},
+    ], data.get("config"), temperature=0.3).strip()
+    structured = structured_daily_summary(raw)
+    if not structured["outline"]:
+        structured["outline"] = [task["title"] for task in current["tasks"][:10]]
+    if not structured["details"]:
+        structured["details"] = "；".join(structured["outline"])
+    ai_report = json.dumps(structured, ensure_ascii=False)
+    stamp = now_iso()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO period_reports(period_type,period_key,start_date,end_date,ai_report,updated_at) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(period_type,period_key) DO UPDATE SET "
+            "start_date=excluded.start_date,end_date=excluded.end_date,ai_report=excluded.ai_report,updated_at=excluded.updated_at",
+            (period_type, period_key, current["start_date"], current["end_date"], ai_report, stamp),
+        )
+    return period_report_data(period_type, period_key)
+
+
 def enriched_task_by_id(task_id: str) -> dict[str, Any]:
     with db() as conn:
-        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        row = conn.execute("SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone()
     if not row:
         raise APIError(404, "任务不存在")
     return enrich_tasks([row])[0]
@@ -1649,7 +1981,7 @@ def create_subtask(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
         raise APIError(400, "子任务标题不能超过 300 个字符")
     stamp, subtask_id = now_iso(), str(uuid.uuid4())
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone():
             raise APIError(404, "任务不存在")
         position = conn.execute(
             "SELECT COALESCE(MAX(position),-1)+1 FROM subtasks WHERE task_id=?", (task_id,)
@@ -1659,6 +1991,7 @@ def create_subtask(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
             "VALUES(?,?,?,0,?,?,?,NULL)",
             (subtask_id, task_id, title, position, stamp, stamp),
         )
+        add_task_activity(task_id, "subtask_added", f"添加了子任务“{title}”", {"subtask_id": subtask_id}, conn, stamp)
     return enriched_task_by_id(task_id)
 
 
@@ -1679,7 +2012,7 @@ def update_subtask(subtask_id: str, data: dict[str, Any]) -> dict[str, Any]:
         raise APIError(400, "没有可更新字段")
     with db() as conn:
         row = conn.execute(
-            "SELECT task_id,is_completed,completed_at FROM subtasks WHERE id=?", (subtask_id,)
+            "SELECT task_id,title,is_completed,completed_at FROM subtasks WHERE id=?", (subtask_id,)
         ).fetchone()
         if not row:
             raise APIError(404, "子任务不存在")
@@ -1688,20 +2021,31 @@ def update_subtask(subtask_id: str, data: dict[str, Any]) -> dict[str, Any]:
             allowed["completed_at"] = (
                 (row["completed_at"] or now_iso()) if requested_completed else None
             )
-        allowed["updated_at"] = now_iso()
+        stamp = now_iso()
+        allowed["updated_at"] = stamp
         assignments = ",".join(f"{key}=?" for key in allowed)
         conn.execute(f"UPDATE subtasks SET {assignments} WHERE id=?", (*allowed.values(), subtask_id))
         task_id = row["task_id"]
+        messages = []
+        action = "subtask_updated"
+        if "title" in allowed and allowed["title"] != row["title"]:
+            messages.append(f"子任务“{row['title']}”改名为“{allowed['title']}”")
+        if requested_completed is not None and int(requested_completed) != int(row["is_completed"]):
+            action = "subtask_completed" if requested_completed else "subtask_reopened"
+            messages.append(f"{'完成' if requested_completed else '重新打开'}了子任务“{allowed.get('title', row['title'])}”")
+        if messages:
+            add_task_activity(task_id, action, "；".join(messages), {"subtask_id": subtask_id}, conn, stamp)
     return enriched_task_by_id(task_id)
 
 
 def delete_subtask(subtask_id: str) -> dict[str, Any]:
     with db() as conn:
-        row = conn.execute("SELECT task_id FROM subtasks WHERE id=?", (subtask_id,)).fetchone()
+        row = conn.execute("SELECT task_id,title FROM subtasks WHERE id=?", (subtask_id,)).fetchone()
         if not row:
             raise APIError(404, "子任务不存在")
         conn.execute("DELETE FROM subtasks WHERE id=?", (subtask_id,))
         task_id = row["task_id"]
+        add_task_activity(task_id, "subtask_deleted", f"删除了子任务“{row['title']}”", {"subtask_id": subtask_id}, conn)
     return enriched_task_by_id(task_id)
 
 
@@ -1709,7 +2053,7 @@ def active_timers_data() -> list[dict[str, Any]]:
     with db() as conn:
         rows = conn.execute(
             "SELECT e.*,t.title AS task_title FROM time_entries e JOIN tasks t ON t.id=e.task_id "
-            "WHERE e.ended_at IS NULL ORDER BY e.started_at"
+            "WHERE t.deleted_at IS NULL AND e.ended_at IS NULL ORDER BY e.started_at"
         ).fetchall()
     result = []
     now = datetime.now(timezone.utc).astimezone()
@@ -1755,7 +2099,7 @@ def timer_state_data() -> dict[str, Any]:
         if paused_ids:
             placeholders = ",".join("?" for _ in paused_ids)
             rows = conn.execute(
-                f"SELECT id,title,status FROM tasks WHERE id IN ({placeholders})", paused_ids
+                f"SELECT id,title,status FROM tasks WHERE deleted_at IS NULL AND id IN ({placeholders})", paused_ids
             ).fetchall()
             by_id = {row["id"]: dict(row) for row in rows}
             paused_tasks = [by_id[task_id] for task_id in paused_ids if task_id in by_id]
@@ -1790,6 +2134,7 @@ def pause_all_timers() -> dict[str, Any]:
                     "UPDATE tasks SET status='doing',completed_at=NULL,updated_at=? WHERE id=?",
                     (stamp, active["task_id"]),
                 )
+                add_task_activity(active["task_id"], "timer_stopped", f"总体暂停计时，本次记录 {duration // 60} 分 {duration % 60} 秒", {"duration_seconds": duration}, conn, stamp)
                 paused_now.append(active["task_id"])
             if paused_now:
                 _save_paused_timer_task_ids(conn, [*paused_ids, *paused_now])
@@ -1803,7 +2148,7 @@ def resume_all_timers() -> dict[str, Any]:
         with db() as conn:
             paused_ids = _paused_timer_task_ids(conn)
             for task_id in paused_ids:
-                task = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+                task = conn.execute("SELECT status FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone()
                 if not task or task["status"] in {"done", "archived"}:
                     continue
                 active = conn.execute(
@@ -1820,6 +2165,7 @@ def resume_all_timers() -> dict[str, Any]:
                     "UPDATE tasks SET status='current',completed_at=NULL,updated_at=? WHERE id=?",
                     (stamp, task_id),
                 )
+                add_task_activity(task_id, "timer_started", "通过总体继续恢复计时", conn=conn, created_at=stamp)
             _save_paused_timer_task_ids(conn, [])
     return {**timer_state_data(), "resumed_count": resumed}
 
@@ -1828,7 +2174,7 @@ def start_task_timer(task_id: str) -> dict[str, Any]:
     stamp = now_iso()
     with LOCK:
         with db() as conn:
-            task = conn.execute("SELECT id,title,status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            task = conn.execute("SELECT id,title,status FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone()
             if not task:
                 raise APIError(404, "任务不存在")
             running = conn.execute(
@@ -1850,6 +2196,7 @@ def start_task_timer(task_id: str) -> dict[str, Any]:
                 "UPDATE tasks SET status='current',completed_at=NULL,updated_at=? WHERE id=?",
                 (stamp, task_id),
             )
+            add_task_activity(task_id, "timer_started", "开始计时，任务进入当前进行", conn=conn, created_at=stamp)
             paused_ids = _paused_timer_task_ids(conn)
             if task_id in paused_ids:
                 _save_paused_timer_task_ids(conn, [value for value in paused_ids if value != task_id])
@@ -1875,6 +2222,7 @@ def stop_task_timer(task_id: str) -> dict[str, Any]:
                 "UPDATE tasks SET status='doing',completed_at=NULL,updated_at=? WHERE id=?",
                 (stamp, task_id),
             )
+            add_task_activity(task_id, "timer_stopped", f"停止计时，本次记录 {duration // 60} 分 {duration % 60} 秒", {"duration_seconds": duration}, conn, stamp)
     return {"timer": None, "task": enriched_task_by_id(task_id)}
 
 
@@ -1882,13 +2230,13 @@ def project_list_data() -> list[dict[str, Any]]:
     with db() as conn:
         rows = conn.execute(
             "SELECT p.*,"
-            "(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id) AS task_count,"
-            "(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.status='done') AS done_count,"
-            "(SELECT COUNT(*) FROM daily_issues i WHERE i.project_id=p.id) AS issue_count,"
-            "(SELECT COUNT(*) FROM daily_issues i WHERE i.project_id=p.id AND i.status NOT IN ('resolved','archived','converted')) AS open_issue_count,"
-            "(SELECT COUNT(*) FROM attachments a JOIN tasks t ON t.id=a.task_id WHERE t.project_id=p.id) + "
-            "(SELECT COUNT(*) FROM daily_issue_attachments a JOIN daily_issues i ON i.id=a.issue_id WHERE i.project_id=p.id) AS attachment_count "
-            "FROM projects p ORDER BY p.updated_at DESC,p.name"
+            "(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL) AS task_count,"
+            "(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL AND t.status='done') AS done_count,"
+            "(SELECT COUNT(*) FROM daily_issues i WHERE i.project_id=p.id AND i.deleted_at IS NULL) AS issue_count,"
+            "(SELECT COUNT(*) FROM daily_issues i WHERE i.project_id=p.id AND i.deleted_at IS NULL AND i.status NOT IN ('resolved','archived','converted')) AS open_issue_count,"
+            "(SELECT COUNT(*) FROM attachments a JOIN tasks t ON t.id=a.task_id WHERE t.project_id=p.id AND t.deleted_at IS NULL) + "
+            "(SELECT COUNT(*) FROM daily_issue_attachments a JOIN daily_issues i ON i.id=a.issue_id WHERE i.project_id=p.id AND i.deleted_at IS NULL) AS attachment_count "
+            "FROM projects p WHERE p.deleted_at IS NULL ORDER BY p.updated_at DESC,p.name"
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -1906,7 +2254,7 @@ def save_project(payload: dict[str, Any], project_id: str | None = None) -> dict
         with db() as conn:
             if project_id:
                 cur = conn.execute(
-                    "UPDATE projects SET name=?,description=?,color=?,updated_at=? WHERE id=?",
+                    "UPDATE projects SET name=?,description=?,color=?,updated_at=? WHERE id=? AND deleted_at IS NULL",
                     (name, description, color, stamp, project_id),
                 )
                 if not cur.rowcount:
@@ -1923,23 +2271,204 @@ def save_project(payload: dict[str, Any], project_id: str | None = None) -> dict
 
 
 def delete_project(project_id: str) -> dict[str, Any]:
+    stamp = now_iso()
     with db() as conn:
-        cur = conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
+        cur = conn.execute(
+            "UPDATE projects SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL",
+            (stamp, stamp, project_id),
+        )
     if not cur.rowcount:
         raise APIError(404, "项目不存在")
     return {"ok": True}
 
 
+RECYCLE_TABLES = {"task": "tasks", "issue": "daily_issues", "project": "projects"}
+
+
+def recycle_bin_data() -> dict[str, Any]:
+    with db() as conn:
+        task_rows = conn.execute(
+            "SELECT t.id,t.title,t.status,t.priority,t.project_id,t.deleted_at,t.created_at,p.name AS project_name "
+            "FROM tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.deleted_at IS NOT NULL "
+            "ORDER BY t.deleted_at DESC"
+        ).fetchall()
+        issue_rows = conn.execute(
+            "SELECT i.id,i.content,i.status,i.severity,i.project_id,i.deleted_at,i.created_at,p.name AS project_name "
+            "FROM daily_issues i LEFT JOIN projects p ON p.id=i.project_id WHERE i.deleted_at IS NOT NULL "
+            "ORDER BY i.deleted_at DESC"
+        ).fetchall()
+        project_rows = conn.execute(
+            "SELECT p.id,p.name,p.description,p.color,p.deleted_at,p.created_at,"
+            "(SELECT COUNT(*) FROM tasks t WHERE t.project_id=p.id AND t.deleted_at IS NULL) AS task_count,"
+            "(SELECT COUNT(*) FROM daily_issues i WHERE i.project_id=p.id AND i.deleted_at IS NULL) AS issue_count "
+            "FROM projects p WHERE p.deleted_at IS NOT NULL ORDER BY p.deleted_at DESC"
+        ).fetchall()
+    items: list[dict[str, Any]] = []
+    for row in task_rows:
+        item = dict(row)
+        item.update({"type": "task", "name": item.pop("title"), "subtitle": item.get("project_name") or "未分组"})
+        items.append(item)
+    for row in issue_rows:
+        item = dict(row)
+        content = str(item.pop("content") or "")
+        item.update({"type": "issue", "name": content.splitlines()[0][:120] or "未命名问题", "subtitle": item.get("project_name") or "未分组"})
+        items.append(item)
+    for row in project_rows:
+        item = dict(row)
+        item.update({"type": "project", "subtitle": f"{item.get('task_count', 0)} 个任务 · {item.get('issue_count', 0)} 个问题"})
+        items.append(item)
+    items.sort(key=lambda item: item.get("deleted_at") or "", reverse=True)
+    return {
+        "items": items,
+        "counts": {
+            "total": len(items),
+            "task": len(task_rows),
+            "issue": len(issue_rows),
+            "project": len(project_rows),
+        },
+    }
+
+
+def restore_recycle_item(item_type: str, item_id: str) -> dict[str, Any]:
+    table = RECYCLE_TABLES.get(item_type)
+    if not table:
+        raise APIError(400, "回收站类型无效")
+    stamp = now_iso()
+    try:
+        with db() as conn:
+            cur = conn.execute(
+                f"UPDATE {table} SET deleted_at=NULL,updated_at=? WHERE id=? AND deleted_at IS NOT NULL",
+                (stamp, item_id),
+            )
+            if item_type == "task" and cur.rowcount:
+                add_task_activity(item_id, "restored", "任务已从回收站恢复", conn=conn, created_at=stamp)
+    except sqlite3.IntegrityError as exc:
+        raise APIError(409, "恢复失败：存在同名项目") from exc
+    if not cur.rowcount:
+        raise APIError(404, "回收站记录不存在")
+    return {"ok": True, "type": item_type, "id": item_id}
+
+
+def permanently_delete_recycle_item(item_type: str, item_id: str) -> dict[str, Any]:
+    table = RECYCLE_TABLES.get(item_type)
+    if not table:
+        raise APIError(400, "回收站类型无效")
+    with db() as conn:
+        cur = conn.execute(f"DELETE FROM {table} WHERE id=? AND deleted_at IS NOT NULL", (item_id,))
+    if not cur.rowcount:
+        raise APIError(404, "回收站记录不存在")
+    return {"ok": True, "type": item_type, "id": item_id}
+
+
+def empty_recycle_bin() -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    with db() as conn:
+        for item_type, table in (("issue", "daily_issues"), ("task", "tasks"), ("project", "projects")):
+            cur = conn.execute(f"DELETE FROM {table} WHERE deleted_at IS NOT NULL")
+            counts[item_type] = cur.rowcount
+    return {"ok": True, "deleted": counts, "total": sum(counts.values())}
+
+
+def dashboard_data() -> dict[str, Any]:
+    today = now_iso()[:10]
+    end_day = datetime.strptime(today, "%Y-%m-%d")
+    days = [(end_day - timedelta(days=offset)).strftime("%Y-%m-%d") for offset in range(6, -1, -1)]
+    start_day = days[0]
+    with db() as conn:
+        task_rows = conn.execute(
+            "SELECT id,status,priority,tags,project_id,estimated_minutes,completed_at FROM tasks WHERE deleted_at IS NULL"
+        ).fetchall()
+        issue_rows = conn.execute(
+            "SELECT status,severity,tags,project_id,created_at,resolved_at FROM daily_issues WHERE deleted_at IS NULL"
+        ).fetchall()
+        project_rows = conn.execute(
+            "SELECT id,name,color FROM projects WHERE deleted_at IS NULL ORDER BY updated_at DESC"
+        ).fetchall()
+        time_rows = conn.execute(
+            "SELECT e.task_id,e.ended_at,e.duration_seconds FROM time_entries e JOIN tasks t ON t.id=e.task_id "
+            "WHERE t.deleted_at IS NULL AND e.ended_at IS NOT NULL"
+        ).fetchall()
+        subtask_rows = conn.execute(
+            "SELECT s.completed_at FROM subtasks s JOIN tasks t ON t.id=s.task_id "
+            "WHERE t.deleted_at IS NULL AND s.is_completed=1 AND substr(s.completed_at,1,10)>=?",
+            (start_day,),
+        ).fetchall()
+
+    tasks = [dict(row) for row in task_rows]
+    issues = [dict(row) for row in issue_rows]
+    status_counts = {status: sum(1 for task in tasks if task["status"] == status)
+                     for status in ("current", "doing", "todo", "done", "archived")}
+    open_tasks = [task for task in tasks if task["status"] not in {"done", "archived"}]
+    priority_counts = {priority: sum(1 for task in open_tasks if task["priority"] == priority)
+                       for priority in ("urgent", "high", "medium", "low")}
+    active_issue_statuses = {"open", "investigating", "waiting"}
+    project_stats = []
+    for project in project_rows:
+        project_tasks = [task for task in tasks if task.get("project_id") == project["id"]]
+        done = sum(1 for task in project_tasks if task["status"] == "done")
+        total = len(project_tasks)
+        project_stats.append({
+            **dict(project), "task_count": total, "done_count": done,
+            "open_issue_count": sum(1 for issue in issues if issue.get("project_id") == project["id"] and issue["status"] in active_issue_statuses),
+            "progress": round(done * 100 / total) if total else 0,
+        })
+    project_stats.sort(key=lambda item: (-item["open_issue_count"], -item["task_count"], item["name"]))
+
+    tag_counts: dict[str, int] = {}
+    for row in [*tasks, *issues]:
+        try:
+            tags = json.loads(row.get("tags") or "[]")
+        except json.JSONDecodeError:
+            tags = []
+        for tag in tags:
+            tag_counts[str(tag)] = tag_counts.get(str(tag), 0) + 1
+
+    trend = []
+    for day in days:
+        completed_tasks = sum(1 for task in tasks if str(task.get("completed_at") or "")[:10] == day)
+        completed_subtasks = sum(1 for row in subtask_rows if str(row["completed_at"] or "")[:10] == day)
+        seconds = sum(int(row["duration_seconds"] or 0) for row in time_rows if str(row["ended_at"] or "")[:10] == day)
+        trend.append({"date": day, "tasks": completed_tasks, "subtasks": completed_subtasks,
+                      "completed": completed_tasks + completed_subtasks, "seconds": seconds})
+
+    time_by_task: dict[str, int] = {}
+    for row in time_rows:
+        time_by_task[row["task_id"]] = time_by_task.get(row["task_id"], 0) + int(row["duration_seconds"] or 0)
+    comparable = [task for task in tasks if task.get("estimated_minutes") and time_by_task.get(task["id"], 0) > 0]
+    ratios = [time_by_task[task["id"]] / (int(task["estimated_minutes"]) * 60) for task in comparable]
+    total_seconds = sum(int(row["duration_seconds"] or 0) for row in time_rows)
+    return {
+        "generated_at": now_iso(),
+        "counts": {
+            "tasks": len(tasks), "open_tasks": len(open_tasks),
+            "completed_today": status_counts["done"] and sum(1 for task in tasks if str(task.get("completed_at") or "")[:10] == today),
+            "open_issues": sum(1 for issue in issues if issue["status"] in active_issue_statuses),
+            "projects": len(project_rows), "total_seconds": total_seconds,
+        },
+        "status": status_counts,
+        "priorities": priority_counts,
+        "issues": {status: sum(1 for issue in issues if issue["status"] == status)
+                   for status in ("open", "investigating", "waiting", "resolved", "converted", "archived")},
+        "trend": trend,
+        "projects": project_stats[:12],
+        "top_tags": [{"name": name, "count": count} for name, count in sorted(tag_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:10]],
+        "estimate_accuracy": {
+            "sample_count": len(ratios),
+            "average_ratio": round(sum(ratios) / len(ratios), 2) if ratios else None,
+        },
+    }
+
+
 def export_report_data(project_id: str | None = None) -> dict[str, Any]:
     project = None
-    where, args = "", []
+    where, args = "WHERE t.deleted_at IS NULL", []
     if project_id:
         with db() as conn:
-            row = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+            row = conn.execute("SELECT * FROM projects WHERE id=? AND deleted_at IS NULL", (project_id,)).fetchone()
         if not row:
             raise APIError(404, "项目不存在")
         project = dict(row)
-        where, args = "WHERE t.project_id=?", [project_id]
+        where, args = "WHERE t.deleted_at IS NULL AND t.project_id=?", [project_id]
     with db() as conn:
         tasks = [dict(row) for row in conn.execute(
             f"SELECT t.*,p.name AS project_name FROM tasks t LEFT JOIN projects p ON p.id=t.project_id {where} "
@@ -1947,7 +2476,7 @@ def export_report_data(project_id: str | None = None) -> dict[str, Any]:
             "CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,t.due_date IS NULL,t.due_date,t.created_at",
             args,
         )]
-        issue_where = "WHERE i.project_id=?" if project_id else ""
+        issue_where = "WHERE i.deleted_at IS NULL AND i.project_id=?" if project_id else "WHERE i.deleted_at IS NULL"
         issues = [dict(row) for row in conn.execute(
             f"SELECT i.*,p.name AS project_name FROM daily_issues i LEFT JOIN projects p ON p.id=i.project_id {issue_where} "
             "ORDER BY i.summary_date DESC,i.created_at DESC",
@@ -1956,9 +2485,9 @@ def export_report_data(project_id: str | None = None) -> dict[str, Any]:
         if project_id:
             summaries = [dict(row) for row in conn.execute(
                 "SELECT s.* FROM daily_summaries s WHERE s.confirmed_at IS NOT NULL AND ("
-                "EXISTS(SELECT 1 FROM tasks t WHERE t.project_id=? AND substr(t.completed_at,1,10)=s.summary_date) OR "
+                "EXISTS(SELECT 1 FROM tasks t WHERE t.deleted_at IS NULL AND t.project_id=? AND substr(t.completed_at,1,10)=s.summary_date) OR "
                 "EXISTS(SELECT 1 FROM subtasks st JOIN tasks pt ON pt.id=st.task_id "
-                "WHERE pt.project_id=? AND st.is_completed=1 AND substr(st.completed_at,1,10)=s.summary_date)) "
+                "WHERE pt.deleted_at IS NULL AND pt.project_id=? AND st.is_completed=1 AND substr(st.completed_at,1,10)=s.summary_date)) "
                 "ORDER BY s.summary_date DESC",
                 (project_id, project_id),
             )]
@@ -2204,6 +2733,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, save_project(self.body(), parts[2]))
                 if method == "DELETE":
                     return self.send_json(200, delete_project(parts[2]))
+            if path == "/api/dashboard" and method == "GET":
+                return self.send_json(200, dashboard_data())
+            if path == "/api/recycle-bin" and method == "GET":
+                return self.send_json(200, recycle_bin_data())
+            if path == "/api/recycle-bin" and method == "DELETE":
+                return self.send_json(200, empty_recycle_bin())
+            if (len(parts) == 5 and parts[:2] == ["api", "recycle-bin"] and
+                    parts[4] == "restore" and method == "POST"):
+                return self.send_json(200, restore_recycle_item(parts[2], parts[3]))
+            if len(parts) == 4 and parts[:2] == ["api", "recycle-bin"] and method == "DELETE":
+                return self.send_json(200, permanently_delete_recycle_item(parts[2], parts[3]))
             if path == "/api/export" and method == "GET":
                 query = parse_qs(parsed.query)
                 content, mime_type, filename = export_report(
@@ -2252,6 +2792,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(201, create_subtask(parts[2], self.body()))
             if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "notes" and method == "PATCH":
                 return self.send_json(200, save_task_notes(parts[2], self.body()))
+            if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "activities" and method == "GET":
+                return self.send_json(200, task_activity_data(parts[2]))
             if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "attachments" and method == "POST":
                 return self.send_json(201, create_attachment(parts[2], self.body()))
             if len(parts) == 3 and parts[:2] == ["api", "subtasks"]:
@@ -2283,6 +2825,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/daily-summaries" and method == "GET":
                 requested = parse_qs(parsed.query).get("month", [now_iso()[:7]])[0]
                 return self.send_json(200, confirmed_daily_summaries(requested))
+            if path == "/api/period-report" and method == "GET":
+                query = parse_qs(parsed.query)
+                report_type = query.get("type", ["week"])[0]
+                report_key = query.get("key", [""])[0]
+                return self.send_json(200, period_report_data(report_type, report_key))
+            if path == "/api/period-report" and method == "POST":
+                return self.send_json(200, save_period_report(self.body()))
             if path == "/api/daily-issues" and method == "POST":
                 return self.send_json(201, create_daily_issue(self.body()))
             if path == "/api/daily-issues" and method == "GET":
@@ -2341,7 +2890,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {"error": "服务器内部错误"})
 
     def list_tasks(self, query: dict[str, list[str]]) -> None:
-        where, args = [], []
+        where, args = ["deleted_at IS NULL"], []
         for key in ("status", "priority"):
             if query.get(key):
                 where.append(f"{key}=?")
@@ -2375,17 +2924,35 @@ class Handler(BaseHTTPRequestHandler):
         clean["updated_at"] = now_iso()
         assignments = ",".join(f"{k}=?" for k in clean)
         with db() as conn:
-            cur = conn.execute(f"UPDATE tasks SET {assignments} WHERE id=?", (*clean.values(), task_id))
+            before = conn.execute("SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone()
+            if not before:
+                raise APIError(404, "任务不存在")
+            cur = conn.execute(f"UPDATE tasks SET {assignments} WHERE id=? AND deleted_at IS NULL", (*clean.values(), task_id))
             if not cur.rowcount:
                 raise APIError(404, "任务不存在")
             row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            activity = task_change_description(dict(before), clean)
+            if activity:
+                add_task_activity(task_id, activity[0], activity[1], conn=conn, created_at=clean["updated_at"])
         if "tags" in clean:
             remember_tags(clean["tags"])
         self.send_json(200, enrich_tasks([row])[0])
 
     def delete_task(self, task_id: str) -> None:
+        stamp = now_iso()
         with db() as conn:
-            cur = conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+            running = conn.execute(
+                "SELECT id,started_at FROM time_entries WHERE task_id=? AND ended_at IS NULL", (task_id,)
+            ).fetchall()
+            for entry in running:
+                duration = max(1, int((datetime.fromisoformat(stamp) - datetime.fromisoformat(entry["started_at"])).total_seconds()))
+                conn.execute("UPDATE time_entries SET ended_at=?,duration_seconds=? WHERE id=?", (stamp, duration, entry["id"]))
+            cur = conn.execute(
+                "UPDATE tasks SET deleted_at=?,updated_at=? WHERE id=? AND deleted_at IS NULL",
+                (stamp, stamp, task_id),
+            )
+            if cur.rowcount:
+                add_task_activity(task_id, "deleted", "任务被移入回收站", conn=conn, created_at=stamp)
         if not cur.rowcount:
             raise APIError(404, "任务不存在")
         self.send_json(200, {"ok": True})
