@@ -68,13 +68,14 @@
         <button class="btn" id="quickManualButton" type="button"><span>＋</span><span class="btn-label">普通添加</span></button>
         <button class="btn btn-primary" id="quickAddButton" type="submit"><span>✦</span><span class="btn-label">智能添加</span></button>
         <div class="quick-add-options">
-          <span class="quick-options-label">普通添加设置</span>
+          <span class="quick-options-label">新增设置</span>
+          <label class="quick-option-field quick-project-field"><span>加入项目</span><select class="select" id="quickProject" aria-label="新任务所属项目"><option value="">未分组</option></select></label>
           <label class="quick-option-field"><span>优先级</span><select class="select" id="quickPriority" aria-label="普通添加优先级"><option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option><option value="urgent">紧急</option></select></label>
           <label class="quick-option-field quick-tag-history-field"><span>已有标签</span><select class="select" id="quickTagSelect" aria-label="选择已有标签"><option value="">选择标签…</option></select></label>
           <label class="quick-option-field quick-new-tag-field"><span>新标签</span><input class="input" id="quickTags" list="tagSuggestions" placeholder="多个用逗号分隔"></label>
           <div class="quick-selected-tags" id="quickSelectedTags" aria-label="已选择标签"></div>
         </div>
-        <span class="quick-add-hint">按 Enter 使用智能识别；下方优先级和标签用于“普通添加”，标题会原样保存且不调用 AI</span>
+        <span class="quick-add-hint">按 Enter 使用智能识别；所选项目同时用于智能添加和普通添加，优先级与标签用于普通添加</span>
       </form>
       <div class="toolbar">
         <div class="toolbar-group" role="group" aria-label="状态筛选">
@@ -236,11 +237,23 @@
       </div>
       <div class="project-layout">
         <section class="agent-panel project-editor-panel">
-          <div class="agent-panel-header"><div><h2 class="agent-panel-title" id="projectFormTitle">新建项目</h2><p class="summary-card-subtitle">名称、说明和识别颜色都可随时修改</p></div></div>
+          <div class="agent-panel-header"><div><h2 class="agent-panel-title" id="projectFormTitle">新建项目</h2><p class="summary-card-subtitle" id="projectFormSubtitle">先创建项目，随后在对应项目中配置自动归集</p></div></div>
           <form class="modal-body form-grid" id="projectForm">
             <label class="field field-full"><span class="field-label">项目名称 *</span><input class="input" id="projectName" maxlength="120" required></label>
             <label class="field field-full"><span class="field-label">项目说明</span><textarea class="textarea" id="projectDescription" rows="4" maxlength="2000"></textarea></label>
             <label class="field"><span class="field-label">识别颜色</span><input class="project-color-input" id="projectColor" type="color" value="#6366f1"></label>
+            <section class="project-auto-configuration field-full" id="projectAutoConfiguration" hidden>
+              <div class="project-auto-configuration-title"><strong>此项目的自动归集</strong><small>仅影响当前正在编辑的项目</small></div>
+              <label class="project-auto-switch" for="projectAutoAssignEnabled">
+                <input id="projectAutoAssignEnabled" type="checkbox" role="switch">
+                <span><strong>按标签自动加入当前项目</strong><small>开启后，后续新建或修改标签的未分组任务会自动加入</small></span>
+              </label>
+              <div class="project-auto-settings" id="projectAutoSettings">
+                <label class="field"><span class="field-label">自动归集标签</span><select class="select" id="projectAutoTagSelect"><option value="">从历史标签选择…</option></select></label>
+                <label class="field"><span class="field-label">添加新标签</span><span class="project-auto-tag-input"><input class="input" id="projectAutoTagInput" maxlength="40" placeholder="输入后按 Enter"><button class="btn btn-sm" id="addProjectAutoTag" type="button">添加</button></span></label>
+                <div class="project-auto-tags" id="projectAutoTags"><span>尚未选择标签</span></div>
+              </div>
+            </section>
             <div class="project-form-actions"><button class="btn" id="cancelProjectEdit" type="button" hidden>取消编辑</button><button class="btn btn-primary" type="submit">保存项目</button></div>
           </form>
         </section>
@@ -316,7 +329,7 @@
         <div class="agent-panel">
           <div class="agent-panel-header"><h2 class="agent-panel-title">规划对话</h2><span class="agent-status" id="agentStatus">等待目标</span></div>
           <div class="chat-messages" id="chatMessages"><div class="message"><div class="message-bubble">告诉我一个想完成的目标，例如“月底前完成个人作品集并上线”。我会让多位 Agent 分别拆解、排序、排期和审阅。</div></div></div>
-          <form class="chat-compose" id="agentForm"><textarea class="textarea" id="objective" rows="3" placeholder="描述想实现的结果，例如：完成作品集并上线；也可以写明风格、资源和限制…" required></textarea><div class="planning-options"><label><span>期望完成日期</span><input class="input" id="planDeadline" type="date"></label><label><span>每天可投入</span><div class="input-with-unit"><input class="input" id="planDailyMinutes" type="number" min="15" step="15" placeholder="可选"><i>分钟</i></div></label></div><button class="btn btn-primary" id="planButton" type="submit">智能生成任务</button></form>
+          <form class="chat-compose" id="agentForm"><textarea class="textarea" id="objective" rows="3" placeholder="描述想实现的结果，例如：完成作品集并上线；也可以写明风格、资源和限制…" required></textarea><div class="planning-options"><label><span>统一加入项目</span><select class="select" id="planProject"><option value="">未分组</option></select></label><label><span>统一标签</span><input class="input" id="planTags" list="tagSuggestions" placeholder="如：作品集, 本月"></label><label><span>期望完成日期</span><input class="input" id="planDeadline" type="date"></label><label><span>每天可投入</span><div class="input-with-unit"><input class="input" id="planDailyMinutes" type="number" min="15" step="15" placeholder="可选"><i>分钟</i></div></label></div><button class="btn btn-primary" id="planButton" type="submit">智能生成任务</button></form>
         </div>
         <aside class="agent-panel"><div class="agent-panel-header"><h2 class="agent-panel-title">协作团队</h2></div><div class="agent-list" id="agentList"></div></aside>
       </div>

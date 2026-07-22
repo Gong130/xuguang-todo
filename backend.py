@@ -59,6 +59,8 @@ def init_db() -> None:
                 name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 description TEXT NOT NULL DEFAULT '',
                 color TEXT NOT NULL DEFAULT '#6366f1',
+                auto_tags TEXT NOT NULL DEFAULT '[]',
+                auto_assign_enabled INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 deleted_at TEXT
@@ -251,6 +253,10 @@ def init_db() -> None:
         existing_project_columns = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
         if "deleted_at" not in existing_project_columns:
             conn.execute("ALTER TABLE projects ADD COLUMN deleted_at TEXT")
+        if "auto_tags" not in existing_project_columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN auto_tags TEXT NOT NULL DEFAULT '[]'")
+        if "auto_assign_enabled" not in existing_project_columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN auto_assign_enabled INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id,status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_issues_project ON daily_issues(project_id,status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_deleted ON tasks(deleted_at)")
@@ -294,6 +300,17 @@ def task_dict(row: sqlite3.Row) -> dict[str, Any]:
     return item
 
 
+def project_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    item = dict(row)
+    try:
+        tags = json.loads(item.get("auto_tags") or "[]")
+    except (json.JSONDecodeError, TypeError):
+        tags = []
+    item["auto_tags"] = tags if isinstance(tags, list) else []
+    item["auto_assign_enabled"] = bool(item.get("auto_assign_enabled"))
+    return item
+
+
 def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Attach subtasks, progress and timer totals to task rows in a bounded set of queries."""
     items = [task_dict(row) if isinstance(row, sqlite3.Row) else dict(row) for row in rows]
@@ -332,7 +349,7 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
     active = {row["task_id"]: dict(row) for row in active_rows}
     notes = {row["task_id"]: row["content"] for row in note_rows}
     attachments: dict[str, list[dict[str, Any]]] = {task_id: [] for task_id in ids}
-    projects = {row["id"]: dict(row) for row in project_rows}
+    projects = {row["id"]: project_dict(row) for row in project_rows}
     for row in attachment_rows:
         attachments[row["task_id"]].append(dict(row))
     for item in items:
@@ -362,6 +379,43 @@ class APIError(Exception):
     def __init__(self, status: int, message: str):
         self.status = status
         self.message = message
+
+
+def normalize_project_auto_tags(value: Any) -> str:
+    if not isinstance(value, list):
+        raise APIError(400, "项目自动归集标签必须是数组")
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in value[:20]:
+        tag = str(raw).strip()[:40]
+        key = tag.casefold()
+        if tag and key not in seen:
+            seen.add(key)
+            result.append(tag)
+    return json.dumps(result, ensure_ascii=False)
+
+
+def auto_project_for_tags(tags_value: Any, conn: sqlite3.Connection) -> dict[str, Any] | None:
+    try:
+        tags = json.loads(tags_value or "[]") if isinstance(tags_value, str) else list(tags_value or [])
+    except (json.JSONDecodeError, TypeError):
+        tags = []
+    task_tags = {str(tag).strip().casefold() for tag in tags if str(tag).strip()}
+    if not task_tags:
+        return None
+    rows = conn.execute(
+        "SELECT p.*,p.rowid AS _creation_order FROM projects p "
+        "WHERE p.deleted_at IS NULL AND p.auto_assign_enabled=1 ORDER BY p.created_at,p.rowid"
+    ).fetchall()
+    best: dict[str, Any] | None = None
+    best_score = 0
+    for row in rows:
+        project = project_dict(row)
+        rule_tags = {str(tag).strip().casefold() for tag in project["auto_tags"] if str(tag).strip()}
+        score = len(task_tags & rule_tags)
+        if score > best_score:
+            best, best_score = project, score
+    return best
 
 
 TASK_STATUS_NAMES = {"todo": "待处理", "doing": "进行中", "current": "当前进行", "done": "已完成", "archived": "已归档"}
@@ -489,6 +543,11 @@ def create_task_record(data: dict[str, Any]) -> dict[str, Any]:
     if values["status"] == "done" and not values["completed_at"]:
         values["completed_at"] = stamp
     with db() as conn:
+        auto_project = None
+        if not values["project_id"]:
+            auto_project = auto_project_for_tags(values["tags"], conn)
+            if auto_project:
+                values["project_id"] = auto_project["id"]
         conn.execute(
             "INSERT INTO tasks(id,title,description,solution,status,priority,due_date,tags,estimated_minutes,"
             "ai_notes,project_id,created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -497,6 +556,11 @@ def create_task_record(data: dict[str, Any]) -> dict[str, Any]:
              values["project_id"], stamp, stamp, values["completed_at"]),
         )
         add_task_activity(task_id, "created", "创建了任务", {"source": "manual_or_api"}, conn, stamp)
+        if auto_project:
+            add_task_activity(
+                task_id, "project_auto_assigned", f"根据标签自动加入项目“{auto_project['name']}”",
+                {"project_id": auto_project["id"], "matched_tags": auto_project["auto_tags"]}, conn, stamp,
+            )
         row = conn.execute("SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone()
     remember_tags(values["tags"])
     return enrich_tasks([row])[0]
@@ -795,7 +859,22 @@ def run_multi_agent(objective: str, config: dict[str, Any] | None = None,
     return result
 
 
-def insert_generated_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def insert_generated_tasks(
+    items: list[dict[str, Any]], project_id: Any = None, shared_tags: Any = None,
+) -> list[dict[str, Any]]:
+    selected_project_id = normalize_project_id(project_id) if project_id else None
+    if shared_tags is None:
+        common_tags: list[str] = []
+    elif isinstance(shared_tags, list):
+        common_tags, seen_tags = [], set()
+        for raw_tag in shared_tags[:20]:
+            tag = str(raw_tag).strip().lstrip("#")[:40]
+            key = tag.casefold()
+            if tag and key not in seen_tags:
+                seen_tags.add(key)
+                common_tags.append(tag)
+    else:
+        raise APIError(400, "批量标签必须是数组")
     created_ids: list[str] = []
     with db() as conn:
         existing_titles = {str(row["title"]).strip().casefold() for row in conn.execute("SELECT title FROM tasks")}
@@ -806,6 +885,20 @@ def insert_generated_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if title_key in existing_titles:
             continue
         prepared = dict(raw)
+        if common_tags:
+            generated_tags = prepared.get("tags", [])
+            if not isinstance(generated_tags, list):
+                generated_tags = []
+            merged_tags, seen_tags = [], set()
+            for raw_tag in [*common_tags, *generated_tags]:
+                tag = str(raw_tag).strip().lstrip("#")[:40]
+                key = tag.casefold()
+                if tag and key not in seen_tags:
+                    seen_tags.add(key)
+                    merged_tags.append(tag)
+            prepared["tags"] = merged_tags[:20]
+        if selected_project_id:
+            prepared["project_id"] = selected_project_id
         rationale = str(raw.get("rationale", "")).strip()
         criteria = str(raw.get("acceptance_criteria", "")).strip()
         notes = []
@@ -819,17 +912,28 @@ def insert_generated_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         task_id, stamp = str(uuid.uuid4()), now_iso()
         values = {
             "description": "", "solution": "", "status": "todo", "priority": "medium", "due_date": None,
-            "tags": "[]", "estimated_minutes": None, "ai_notes": "", "completed_at": None,
+            "tags": "[]", "estimated_minutes": None, "ai_notes": "", "completed_at": None, "project_id": None,
             **clean,
         }
         with db() as conn:
+            auto_project = None
+            if not values["project_id"]:
+                auto_project = auto_project_for_tags(values["tags"], conn)
+                if auto_project:
+                    values["project_id"] = auto_project["id"]
             conn.execute(
                 "INSERT INTO tasks(id,title,description,solution,status,priority,due_date,tags,estimated_minutes,"
-                "ai_notes,created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "ai_notes,project_id,created_at,updated_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, values["title"], values["description"], values["solution"], values["status"], values["priority"],
                  values["due_date"], values["tags"], values["estimated_minutes"], values["ai_notes"],
-                 stamp, stamp, values["completed_at"]),
+                 values["project_id"], stamp, stamp, values["completed_at"]),
             )
+            add_task_activity(task_id, "created", "由多 Agent 规划创建任务", {"source": "multi_agent"}, conn, stamp)
+            if auto_project:
+                add_task_activity(
+                    task_id, "project_auto_assigned", f"根据标签自动加入项目“{auto_project['name']}”",
+                    {"project_id": auto_project["id"], "matched_tags": auto_project["auto_tags"]}, conn, stamp,
+                )
             subtasks = raw.get("subtasks", [])
             if isinstance(subtasks, list):
                 for position, subtask in enumerate(subtasks[:20]):
@@ -854,7 +958,8 @@ def insert_generated_tasks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 BACKUP_TABLES: dict[str, tuple[str, ...]] = {
-    "projects": ("id", "name", "description", "color", "created_at", "updated_at", "deleted_at"),
+    "projects": ("id", "name", "description", "color", "auto_tags", "auto_assign_enabled",
+                 "created_at", "updated_at", "deleted_at"),
     "tasks": ("id", "title", "description", "solution", "status", "priority", "due_date", "tags", "estimated_minutes",
               "ai_notes", "project_id", "created_at", "updated_at", "completed_at", "deleted_at"),
     "subtasks": ("id", "task_id", "title", "is_completed", "position", "created_at", "updated_at", "completed_at"),
@@ -876,7 +981,7 @@ BACKUP_TABLES: dict[str, tuple[str, ...]] = {
 }
 
 BACKUP_DEFAULTS: dict[str, dict[str, Any]] = {
-    "projects": {"deleted_at": None},
+    "projects": {"auto_tags": "[]", "auto_assign_enabled": 0, "deleted_at": None},
     "tasks": {"solution": "", "project_id": None, "deleted_at": None},
     "daily_summaries": {"confirmed_manual_notes": "", "confirmed_ai_summary": "", "confirmed_at": None},
     "daily_issues": {
@@ -1002,6 +1107,12 @@ def batch_change_tasks(payload: dict[str, Any]) -> dict[str, Any]:
                         current_tags = []
                     merged = list(dict.fromkeys([*current_tags, *(str(tag).strip()[:40] for tag in add_tags if str(tag).strip())]))[:20]
                     item_changes["tags"] = json.dumps(merged, ensure_ascii=False)
+                auto_project = None
+                resulting_project_id = item_changes.get("project_id", row["project_id"])
+                if "tags" in item_changes and not resulting_project_id:
+                    auto_project = auto_project_for_tags(item_changes["tags"], conn)
+                    if auto_project:
+                        item_changes["project_id"] = auto_project["id"]
                 status = item_changes.get("status")
                 if status and status != "current":
                     active_rows = conn.execute(
@@ -1020,6 +1131,11 @@ def batch_change_tasks(payload: dict[str, Any]) -> dict[str, Any]:
                 activity = task_change_description(dict(row), item_changes)
                 if activity:
                     add_task_activity(row["id"], activity[0], "批量操作：" + activity[1], conn=conn, created_at=stamp)
+                if auto_project:
+                    add_task_activity(
+                        row["id"], "project_auto_assigned", f"根据标签自动加入项目“{auto_project['name']}”",
+                        {"project_id": auto_project["id"], "matched_tags": auto_project["auto_tags"]}, conn, stamp,
+                    )
             updated_rows = conn.execute(f"SELECT * FROM tasks WHERE deleted_at IS NULL AND id IN ({placeholders})", task_ids).fetchall()
     if add_tags:
         remember_tags(json.dumps(add_tags, ensure_ascii=False))
@@ -2238,36 +2354,87 @@ def project_list_data() -> list[dict[str, Any]]:
             "(SELECT COUNT(*) FROM daily_issue_attachments a JOIN daily_issues i ON i.id=a.issue_id WHERE i.project_id=p.id AND i.deleted_at IS NULL) AS attachment_count "
             "FROM projects p WHERE p.deleted_at IS NULL ORDER BY p.updated_at DESC,p.name"
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [project_dict(row) for row in rows]
 
 
 def save_project(payload: dict[str, Any], project_id: str | None = None) -> dict[str, Any]:
-    name = str(payload.get("name", "")).strip()[:120]
+    current = None
+    if project_id:
+        with db() as conn:
+            current = conn.execute("SELECT * FROM projects WHERE id=? AND deleted_at IS NULL", (project_id,)).fetchone()
+        if not current:
+            raise APIError(404, "项目不存在")
+    name = str(payload.get("name", current["name"] if current else "")).strip()[:120]
     if not name:
         raise APIError(400, "项目名称不能为空")
-    description = str(payload.get("description", "")).strip()[:2000]
-    color = str(payload.get("color", "#6366f1")).strip().lower()
+    description = str(payload.get("description", current["description"] if current else "")).strip()[:2000]
+    color = str(payload.get("color", current["color"] if current else "#6366f1")).strip().lower()
     if not re.fullmatch(r"#[0-9a-f]{6}", color):
         raise APIError(400, "项目颜色格式无效")
+    auto_tags = (normalize_project_auto_tags(payload["auto_tags"]) if "auto_tags" in payload else
+                 (current["auto_tags"] if current else "[]"))
+    if "auto_assign_enabled" in payload:
+        raw_enabled = payload["auto_assign_enabled"]
+        enabled = raw_enabled if isinstance(raw_enabled, bool) else str(raw_enabled).strip().lower() in {"1", "true", "yes", "on"}
+        auto_assign_enabled = 1 if enabled else 0
+    else:
+        auto_assign_enabled = int(current["auto_assign_enabled"] or 0) if current else 0
     stamp = now_iso()
     try:
         with db() as conn:
             if project_id:
                 cur = conn.execute(
-                    "UPDATE projects SET name=?,description=?,color=?,updated_at=? WHERE id=? AND deleted_at IS NULL",
-                    (name, description, color, stamp, project_id),
+                    "UPDATE projects SET name=?,description=?,color=?,auto_tags=?,auto_assign_enabled=?,updated_at=? "
+                    "WHERE id=? AND deleted_at IS NULL",
+                    (name, description, color, auto_tags, auto_assign_enabled, stamp, project_id),
                 )
                 if not cur.rowcount:
                     raise APIError(404, "项目不存在")
             else:
                 project_id = str(uuid.uuid4())
                 conn.execute(
-                    "INSERT INTO projects(id,name,description,color,created_at,updated_at) VALUES(?,?,?,?,?,?)",
-                    (project_id, name, description, color, stamp, stamp),
+                    "INSERT INTO projects(id,name,description,color,auto_tags,auto_assign_enabled,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (project_id, name, description, color, auto_tags, auto_assign_enabled, stamp, stamp),
                 )
     except sqlite3.IntegrityError as exc:
         raise APIError(409, "已经存在同名项目") from exc
     return next(project for project in project_list_data() if project["id"] == project_id)
+
+
+def auto_assign_existing_tasks(project_id: str) -> dict[str, Any]:
+    stamp = now_iso()
+    assigned_ids: list[str] = []
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM projects WHERE id=? AND deleted_at IS NULL", (project_id,)
+        ).fetchone()
+        if not row:
+            raise APIError(404, "项目不存在")
+        project = project_dict(row)
+        if not project["auto_assign_enabled"]:
+            raise APIError(400, "请先开启项目的标签自动归集")
+        rule_tags = {str(tag).strip().casefold() for tag in project["auto_tags"] if str(tag).strip()}
+        if not rule_tags:
+            raise APIError(400, "请先为项目选择自动归集标签")
+        tasks = conn.execute(
+            "SELECT id,tags FROM tasks WHERE project_id IS NULL AND deleted_at IS NULL ORDER BY created_at,id"
+        ).fetchall()
+        for task in tasks:
+            try:
+                tags = json.loads(task["tags"] or "[]")
+            except json.JSONDecodeError:
+                tags = []
+            task_tags = {str(tag).strip().casefold() for tag in tags if str(tag).strip()}
+            if not task_tags & rule_tags:
+                continue
+            conn.execute("UPDATE tasks SET project_id=?,updated_at=? WHERE id=?", (project_id, stamp, task["id"]))
+            add_task_activity(
+                task["id"], "project_auto_assigned", f"按项目设置归集到“{project['name']}”",
+                {"project_id": project_id, "matched_tags": sorted(task_tags & rule_tags)}, conn, stamp,
+            )
+            assigned_ids.append(task["id"])
+    return {"ok": True, "assigned": len(assigned_ids), "task_ids": assigned_ids}
 
 
 def delete_project(project_id: str) -> dict[str, Any]:
@@ -2728,6 +2895,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, project_list_data())
             if path == "/api/projects" and method == "POST":
                 return self.send_json(201, save_project(self.body()))
+            if (len(parts) == 4 and parts[:2] == ["api", "projects"] and
+                    parts[3] == "auto-assign" and method == "POST"):
+                return self.send_json(200, auto_assign_existing_tasks(parts[2]))
             if len(parts) == 3 and parts[:2] == ["api", "projects"]:
                 if method == "PATCH":
                     return self.send_json(200, save_project(self.body(), parts[2]))
@@ -2876,7 +3046,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise APIError(400, "objective 不能为空")
                 result = run_multi_agent(objective, payload.get("config"), payload.get("agents"))
                 if payload.get("create_tasks"):
-                    result["created_tasks"] = insert_generated_tasks(result.get("plan", {}).get("tasks", []))
+                    result["created_tasks"] = insert_generated_tasks(
+                        result.get("plan", {}).get("tasks", []),
+                        project_id=payload.get("project_id"), shared_tags=payload.get("shared_tags"),
+                    )
                 return self.send_json(200, result)
             if path == "/api/ai/runs" and method == "GET":
                 with db() as conn:
@@ -2922,11 +3095,17 @@ class Handler(BaseHTTPRequestHandler):
         elif clean.get("status") and clean["status"] != "done" and "completed_at" not in clean:
             clean["completed_at"] = None
         clean["updated_at"] = now_iso()
-        assignments = ",".join(f"{k}=?" for k in clean)
         with db() as conn:
             before = conn.execute("SELECT * FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone()
             if not before:
                 raise APIError(404, "任务不存在")
+            auto_project = None
+            resulting_project_id = clean.get("project_id", before["project_id"])
+            if "tags" in clean and not resulting_project_id:
+                auto_project = auto_project_for_tags(clean["tags"], conn)
+                if auto_project:
+                    clean["project_id"] = auto_project["id"]
+            assignments = ",".join(f"{k}=?" for k in clean)
             cur = conn.execute(f"UPDATE tasks SET {assignments} WHERE id=? AND deleted_at IS NULL", (*clean.values(), task_id))
             if not cur.rowcount:
                 raise APIError(404, "任务不存在")
@@ -2934,6 +3113,12 @@ class Handler(BaseHTTPRequestHandler):
             activity = task_change_description(dict(before), clean)
             if activity:
                 add_task_activity(task_id, activity[0], activity[1], conn=conn, created_at=clean["updated_at"])
+            if auto_project:
+                add_task_activity(
+                    task_id, "project_auto_assigned", f"根据标签自动加入项目“{auto_project['name']}”",
+                    {"project_id": auto_project["id"], "matched_tags": auto_project["auto_tags"]}, conn,
+                    clean["updated_at"],
+                )
         if "tags" in clean:
             remember_tags(clean["tags"])
         self.send_json(200, enrich_tasks([row])[0])

@@ -235,6 +235,29 @@ class BackendAPITests(unittest.TestCase):
         duplicate = backend.insert_generated_tasks([{"title": title}])
         self.assertEqual(duplicate, [])
 
+        status, project = self.request("POST", "/api/projects", {
+            "name": "多 Agent 统一归组项目", "color": "#7c3aed",
+        })
+        self.assertEqual(status, 201)
+        planned = {
+            "objective": "批量归组验证",
+            "plan": {"summary": "已拆解", "tasks": [
+                {"title": "统一归组任务甲", "tags": ["原标签"]},
+                {"title": "统一归组任务乙", "tags": []},
+            ]},
+            "agents": [], "errors": {},
+        }
+        with mock.patch.object(backend, "run_multi_agent", return_value=planned):
+            status, result = self.request("POST", "/api/ai/plan", {
+                "objective": "批量归组验证", "create_tasks": True,
+                "project_id": project["id"], "shared_tags": ["同批计划", "#本月"],
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(len(result["created_tasks"]), 2)
+        self.assertTrue(all(task["project_id"] == project["id"] for task in result["created_tasks"]))
+        self.assertTrue(all({"同批计划", "本月"}.issubset(task["tags"]) for task in result["created_tasks"]))
+        self.assertIn("原标签", result["created_tasks"][0]["tags"])
+
     def test_smart_quick_add_and_local_fallback(self) -> None:
         parsed = backend.local_quick_parse("明天下午3点完成周报 #工作 高优先级 预计30分钟")
         self.assertEqual(parsed["title"], "完成周报")
@@ -584,6 +607,78 @@ class BackendAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, tasks = self.request("GET", "/api/tasks")
         self.assertIsNone(next(item for item in tasks if item["id"] == task["id"])["project_id"])
+
+    def test_project_tag_auto_assignment_toggle_and_existing_collection(self) -> None:
+        status, existing = self.request("POST", "/api/tasks", {
+            "title": "补充历史文档", "tags": ["文档"],
+        })
+        self.assertEqual(status, 201)
+        self.assertIsNone(existing["project_id"])
+
+        status, broad = self.request("POST", "/api/projects", {
+            "name": "发布事项", "color": "#2563eb", "auto_tags": ["发布"],
+            "auto_assign_enabled": True,
+        })
+        self.assertEqual(status, 201)
+        self.assertTrue(broad["auto_assign_enabled"])
+        self.assertEqual(broad["auto_tags"], ["发布"])
+        status, specific = self.request("POST", "/api/projects", {
+            "name": "发布文档", "color": "#7c3aed", "auto_tags": ["发布", "文档"],
+            "auto_assign_enabled": True,
+        })
+        self.assertEqual(status, 201)
+
+        status, matched = self.request("POST", "/api/tasks", {
+            "title": "编写新版发布说明", "tags": ["发布", "文档"],
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(matched["project_id"], specific["id"])
+        status, activities = self.request("GET", f"/api/tasks/{matched['id']}/activities")
+        self.assertEqual(status, 200)
+        self.assertTrue(any(item["action"] == "project_auto_assigned" for item in activities))
+
+        status, broad_only = self.request("POST", "/api/tasks", {
+            "title": "准备发布检查", "tags": ["发布"],
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(broad_only["project_id"], broad["id"])
+
+        status, manual = self.request("POST", "/api/tasks", {
+            "title": "手动指定项目", "tags": ["发布", "文档"], "project_id": broad["id"],
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(manual["project_id"], broad["id"])
+
+        status, later_tagged = self.request("POST", "/api/tasks", {"title": "稍后补标签"})
+        self.assertEqual(status, 201)
+        status, later_tagged = self.request("PATCH", f"/api/tasks/{later_tagged['id']}", {
+            "tags": ["发布", "文档"],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(later_tagged["project_id"], specific["id"])
+
+        status, specific = self.request("PATCH", f"/api/projects/{specific['id']}", {
+            "auto_assign_enabled": False,
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(specific["auto_assign_enabled"])
+        self.assertEqual(specific["auto_tags"], ["发布", "文档"])
+        status, while_disabled = self.request("POST", "/api/tasks", {
+            "title": "关闭期间新增的文档", "tags": ["文档"],
+        })
+        self.assertEqual(status, 201)
+        self.assertIsNone(while_disabled["project_id"])
+
+        status, specific = self.request("PATCH", f"/api/projects/{specific['id']}", {
+            "auto_assign_enabled": True,
+        })
+        self.assertEqual(status, 200)
+        status, collected = self.request("POST", f"/api/projects/{specific['id']}/auto-assign", {})
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(collected["assigned"], 2)
+        self.assertTrue({existing["id"], while_disabled["id"]}.issubset(set(collected["task_ids"])))
+        self.request("PATCH", f"/api/projects/{broad['id']}", {"auto_assign_enabled": False})
+        self.request("PATCH", f"/api/projects/{specific['id']}", {"auto_assign_enabled": False})
 
     def test_issue_management_details_analysis_attachments_links_and_batch(self) -> None:
         status, related_task = self.request("POST", "/api/tasks", {"title": "跟进客户授权"})
