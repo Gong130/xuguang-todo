@@ -12,9 +12,13 @@ const state = {
   issueBatchMode: false, issueSelectedIds: new Set(), issueDetailId: null, issueReminderNotified: new Set(),
   calendarCursor: new Date(new Date().getFullYear(), new Date().getMonth(), 1), calendarSelected: localDay(),
   calendarSummaries: [],
-  editingProjectId: null, projectTaskProjectId: null, projectTaskSelectedIds: new Set(),
+  editingProjectId: null, projectTaskProjectId: null, projectTaskSelectedIds: new Set(), projectAutoSelectedTags: new Set(),
   historyQuery: "", historyTag: "", historyProject: "",
   commandIndex: 0, commandResults: [],
+  dashboard: null, recycleBin: { items: [], counts: { total: 0, task: 0, issue: 0, project: 0 } }, recycleFilter: "all",
+  quickSelectedTags: new Set(),
+  taskActivities: [], periodReportType: "week", periodReport: null,
+  createdTaskFocusTimer: null, createdTaskHighlightTimer: null,
 };
 
 async function api(path, options = {}) {
@@ -50,6 +54,24 @@ function formatDate(value) {
   return new Intl.DateTimeFormat("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
+function formatCreatedAt(value) {
+  if (!value) return "未知时间";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value).slice(0, 16).replace("T", " ");
+  const now = new Date();
+  const time = new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(date);
+  if (localDay(date) === localDay(now)) return `今天 ${time}`;
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (localDay(date) === localDay(yesterday)) return `昨天 ${time}`;
+  const dateText = date.getFullYear() === now.getFullYear()
+    ? `${date.getMonth() + 1}月${date.getDate()}日`
+    : `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+  return `${dateText} ${time}`;
+}
+
 function toDatetimeLocal(value) {
   if (!value) return "";
   const d = new Date(value);
@@ -78,6 +100,178 @@ async function loadProjects(refreshRelated = false) {
   } catch (error) { toast(error.message, "error"); }
 }
 
+async function loadRecycleBin() {
+  try {
+    state.recycleBin = await api("/api/recycle-bin");
+    $("#recycleCount").textContent = state.recycleBin.counts.total;
+    renderRecycleBin();
+  } catch (error) { toast(error.message, "error"); }
+}
+
+function renderRecycleBin() {
+  const counts = state.recycleBin.counts || {};
+  $("#recycleTotal").textContent = counts.total || 0;
+  $("#recycleTaskCount").textContent = counts.task || 0;
+  $("#recycleIssueCount").textContent = counts.issue || 0;
+  $("#recycleProjectCount").textContent = counts.project || 0;
+  const items = (state.recycleBin.items || []).filter(item => state.recycleFilter === "all" || item.type === state.recycleFilter);
+  const list = $("#recycleList");
+  list.replaceChildren();
+  const typeNames = { task: "任务", issue: "问题", project: "项目" };
+  const typeIcons = { task: "☷", issue: "◇", project: "◆" };
+  for (const item of items) {
+    const card = document.createElement("article");
+    card.className = `recycle-item recycle-${item.type}`;
+    const icon = document.createElement("span");
+    icon.className = "recycle-icon";
+    icon.textContent = typeIcons[item.type] || "♲";
+    const content = document.createElement("div");
+    content.className = "recycle-content";
+    const heading = document.createElement("div");
+    heading.className = "recycle-heading";
+    const name = document.createElement("strong");
+    name.textContent = item.name;
+    const badge = document.createElement("span");
+    badge.className = "recycle-type";
+    badge.textContent = typeNames[item.type] || item.type;
+    heading.append(name, badge);
+    const meta = document.createElement("small");
+    meta.textContent = `${item.subtitle || ""} · 删除于 ${formatDate(item.deleted_at)}`;
+    content.append(heading, meta);
+    const actions = document.createElement("div");
+    actions.className = "recycle-actions";
+    const restore = document.createElement("button");
+    restore.type = "button"; restore.className = "btn btn-primary btn-sm"; restore.textContent = "恢复";
+    restore.addEventListener("click", () => restoreRecycleItem(item));
+    const remove = document.createElement("button");
+    remove.type = "button"; remove.className = "btn btn-danger btn-sm"; remove.textContent = "彻底删除";
+    remove.addEventListener("click", () => permanentlyDeleteRecycleItem(item));
+    actions.append(restore, remove);
+    card.append(icon, content, actions);
+    list.append(card);
+  }
+  $("#recycleEmpty").hidden = items.length !== 0;
+  $("#emptyRecycleBin").disabled = !(counts.total > 0);
+}
+
+async function refreshWorkspaceAfterRecycle() {
+  await Promise.all([loadTasks(), loadIssues(), loadProjects(), loadRecycleBin()]);
+  if (state.dashboard) await loadDashboard();
+}
+
+async function restoreRecycleItem(item) {
+  try {
+    await api(`/api/recycle-bin/${item.type}/${encodeURIComponent(item.id)}/restore`, { method: "POST", body: "{}" });
+    await refreshWorkspaceAfterRecycle();
+    toast(`“${item.name}”已恢复`);
+  } catch (error) { toast(error.message, "error"); }
+}
+
+async function permanentlyDeleteRecycleItem(item) {
+  if (!confirm(`彻底删除“${item.name}”吗？此操作无法撤销。`)) return;
+  try {
+    await api(`/api/recycle-bin/${item.type}/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+    await loadRecycleBin();
+    toast("记录已彻底删除");
+  } catch (error) { toast(error.message, "error"); }
+}
+
+async function emptyRecycleBin() {
+  const count = state.recycleBin.counts?.total || 0;
+  if (!count || !confirm(`彻底删除回收站中的 ${count} 条记录吗？此操作无法撤销。`)) return;
+  try {
+    await api("/api/recycle-bin", { method: "DELETE" });
+    await loadRecycleBin();
+    toast("回收站已清空");
+  } catch (error) { toast(error.message, "error"); }
+}
+
+async function loadDashboard() {
+  try {
+    state.dashboard = await api("/api/dashboard");
+    renderDashboard();
+  } catch (error) { toast(error.message, "error"); }
+}
+
+function humanMinutes(seconds) {
+  const minutes = Math.round(Number(seconds || 0) / 60);
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
+}
+
+function renderMetricBars(selector, values, labels, colors = {}) {
+  const root = $(selector); root.replaceChildren();
+  const maximum = Math.max(1, ...Object.values(values || {}).map(Number));
+  for (const [key, label] of Object.entries(labels)) {
+    const value = Number(values?.[key] || 0);
+    const row = document.createElement("div"); row.className = "metric-row";
+    const head = document.createElement("div"); head.className = "metric-head";
+    const name = document.createElement("span"); name.textContent = label;
+    const count = document.createElement("strong"); count.textContent = value;
+    head.append(name, count);
+    const track = document.createElement("div"); track.className = "metric-track";
+    const bar = document.createElement("i"); bar.style.width = `${Math.max(value ? 5 : 0, value * 100 / maximum)}%`;
+    if (colors[key]) bar.style.background = colors[key];
+    track.append(bar); row.append(head, track); root.append(row);
+  }
+}
+
+function renderDashboard() {
+  const data = state.dashboard; if (!data) return;
+  $("#dashboardOpenTasks").textContent = data.counts.open_tasks || 0;
+  $("#dashboardTodayDone").textContent = data.counts.completed_today || 0;
+  $("#dashboardOpenIssues").textContent = data.counts.open_issues || 0;
+  $("#dashboardTime").textContent = humanMinutes(data.counts.total_seconds);
+  renderMetricBars("#dashboardStatus", data.status, { current: "当前进行", doing: "进行中", todo: "待处理", done: "已完成", archived: "已归档" });
+  renderMetricBars("#dashboardPriorities", data.priorities, { urgent: "紧急", high: "高", medium: "中", low: "低" },
+    { urgent: "#ef4444", high: "#f97316", medium: "#6366f1", low: "#22c55e" });
+
+  const trend = $("#dashboardTrend"); trend.replaceChildren();
+  const maxCompleted = Math.max(1, ...data.trend.map(day => day.completed));
+  for (const day of data.trend) {
+    const column = document.createElement("div"); column.className = "trend-column";
+    const value = document.createElement("strong"); value.textContent = day.completed;
+    const track = document.createElement("div"); track.className = "trend-track";
+    const bar = document.createElement("i"); bar.style.height = `${Math.max(day.completed ? 8 : 2, day.completed * 100 / maxCompleted)}%`;
+    bar.title = `${day.tasks} 个主任务，${day.subtasks} 个子任务；专注 ${humanMinutes(day.seconds)}`;
+    track.append(bar);
+    const label = document.createElement("span"); label.textContent = `${Number(day.date.slice(5, 7))}/${Number(day.date.slice(8, 10))}`;
+    const detail = document.createElement("small"); detail.textContent = humanMinutes(day.seconds);
+    column.append(value, track, label, detail); trend.append(column);
+  }
+
+  const projects = $("#dashboardProjects"); projects.replaceChildren();
+  for (const project of data.projects) {
+    const row = document.createElement("button"); row.type = "button"; row.className = "dashboard-project-row";
+    row.addEventListener("click", () => openProjectTasks(project));
+    const head = document.createElement("div");
+    const name = document.createElement("strong"); name.textContent = project.name;
+    const meta = document.createElement("span"); meta.textContent = `${project.done_count}/${project.task_count} 完成 · ${project.open_issue_count} 个开放问题`;
+    head.append(name, meta);
+    const progress = document.createElement("div"); progress.className = "project-progress";
+    const bar = document.createElement("i"); bar.style.width = `${project.progress}%`; bar.style.background = project.color;
+    progress.append(bar);
+    const percent = document.createElement("b"); percent.textContent = `${project.progress}%`;
+    row.append(head, progress, percent); projects.append(row);
+  }
+  $("#dashboardProjectsEmpty").hidden = data.projects.length !== 0;
+  const tags = $("#dashboardTags"); tags.replaceChildren();
+  for (const tag of data.top_tags) {
+    const chip = document.createElement("span"); chip.className = "dashboard-tag";
+    const name = document.createElement("span"); name.textContent = `#${tag.name}`;
+    const count = document.createElement("strong"); count.textContent = tag.count;
+    chip.append(name, count); tags.append(chip);
+  }
+  $("#dashboardTagsEmpty").hidden = data.top_tags.length !== 0;
+  const accuracy = data.estimate_accuracy;
+  $("#dashboardEstimateRatio").textContent = accuracy.average_ratio == null ? "—" : `${Math.round(accuracy.average_ratio * 100)}%`;
+  $("#dashboardEstimateHint").textContent = accuracy.sample_count
+    ? `实际用时 / 预计用时，基于 ${accuracy.sample_count} 个有计时的任务`
+    : "暂无同时包含预计用时和计时的任务";
+}
+
 function fillProjectSelect(selector, firstLabel) {
   const select = $(selector);
   if (!select) return;
@@ -88,6 +282,8 @@ function fillProjectSelect(selector, firstLabel) {
 
 function renderProjectOptions() {
   fillProjectSelect("#projectFilter", "全部项目");
+  fillProjectSelect("#quickProject", "未分组");
+  fillProjectSelect("#planProject", "未分组");
   fillProjectSelect("#issueProjectFilter", "全部项目");
   fillProjectSelect("#taskProject", "未分组");
   fillProjectSelect("#issueProject", "未分组");
@@ -97,29 +293,94 @@ function renderProjectOptions() {
   $("#projectFilter").value = state.projects.some(project => project.id === state.project) ? state.project : "";
   $("#issueProjectFilter").value = state.projects.some(project => project.id === state.issueProject) ? state.issueProject : "";
   $("#historyProjectFilter").value = state.projects.some(project => project.id === state.historyProject) ? state.historyProject : "";
+  if (!$("#quickProject").value && state.projects.some(project => project.id === state.project)) {
+    $("#quickProject").value = state.project;
+  }
 }
 
 function resetProjectForm() {
   state.editingProjectId = null;
   $("#projectForm").reset();
   $("#projectColor").value = "#6366f1";
+  state.projectAutoSelectedTags.clear();
+  $("#projectAutoAssignEnabled").checked = false;
+  $("#projectAutoTagInput").value = "";
+  $("#projectAutoConfiguration").hidden = true;
+  renderProjectAutoTags();
   $("#projectFormTitle").textContent = "新建项目";
+  $("#projectFormSubtitle").textContent = "先创建项目，随后在对应项目中配置自动归集";
   $("#cancelProjectEdit").hidden = true;
 }
 
-function editProject(project) {
+function updateProjectAutoSettingsState() {
+  const enabled = $("#projectAutoAssignEnabled").checked;
+  $("#projectAutoSettings").classList.toggle("is-disabled", !enabled);
+  $("#projectAutoTagSelect").disabled = !enabled;
+  $("#projectAutoTagInput").disabled = !enabled;
+  $("#addProjectAutoTag").disabled = !enabled;
+}
+
+function addProjectAutoTag(value) {
+  const tag = String(value || "").trim().replace(/^#/, "").slice(0, 40);
+  if (!tag) return;
+  const existing = [...state.projectAutoSelectedTags].find(item => item.toLocaleLowerCase() === tag.toLocaleLowerCase());
+  if (!existing && state.projectAutoSelectedTags.size < 20) state.projectAutoSelectedTags.add(tag);
+  $("#projectAutoTagInput").value = "";
+  $("#projectAutoTagSelect").value = "";
+  renderProjectAutoTags();
+}
+
+function renderProjectAutoTags() {
+  const select = $("#projectAutoTagSelect");
+  const root = $("#projectAutoTags");
+  if (!select || !root) return;
+  select.replaceChildren(new Option("从历史标签选择…", ""));
+  for (const item of state.tagHistory) {
+    if ([...state.projectAutoSelectedTags].some(tag => tag.toLocaleLowerCase() === item.name.toLocaleLowerCase())) continue;
+    select.append(new Option(`#${item.name}`, item.name));
+  }
+  root.replaceChildren();
+  for (const tag of state.projectAutoSelectedTags) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "project-auto-tag-chip";
+    chip.textContent = `#${tag} ×`;
+    chip.title = `移除自动归集标签 ${tag}`;
+    chip.addEventListener("click", () => { state.projectAutoSelectedTags.delete(tag); renderProjectAutoTags(); });
+    root.append(chip);
+  }
+  if (!state.projectAutoSelectedTags.size) {
+    const empty = document.createElement("span");
+    empty.textContent = "尚未选择标签";
+    root.append(empty);
+  }
+  updateProjectAutoSettingsState();
+}
+
+function editProject(project, focusAutoSettings = false) {
   state.editingProjectId = project.id;
   $("#projectName").value = project.name;
   $("#projectDescription").value = project.description || "";
   $("#projectColor").value = project.color || "#6366f1";
-  $("#projectFormTitle").textContent = "编辑项目";
+  state.projectAutoSelectedTags = new Set(project.auto_tags || []);
+  $("#projectAutoAssignEnabled").checked = Boolean(project.auto_assign_enabled);
+  $("#projectAutoConfiguration").hidden = false;
+  renderProjectAutoTags();
+  $("#projectFormTitle").textContent = `项目设置 · ${project.name}`;
+  $("#projectFormSubtitle").textContent = "当前设置只属于这个项目";
   $("#cancelProjectEdit").hidden = false;
-  $("#projectName").focus();
+  const target = focusAutoSettings ? $("#projectAutoConfiguration") : $("#projectName");
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  setTimeout(() => (focusAutoSettings ? $("#projectAutoAssignEnabled") : $("#projectName")).focus(), 180);
 }
 
 async function saveProject(event) {
   event.preventDefault();
   const payload = { name: $("#projectName").value, description: $("#projectDescription").value, color: $("#projectColor").value };
+  if (state.editingProjectId) {
+    payload.auto_assign_enabled = $("#projectAutoAssignEnabled").checked;
+    payload.auto_tags = [...state.projectAutoSelectedTags];
+  }
   const path = state.editingProjectId ? `/api/projects/${encodeURIComponent(state.editingProjectId)}` : "/api/projects";
   try {
     await api(path, { method: state.editingProjectId ? "PATCH" : "POST", body: JSON.stringify(payload) });
@@ -131,13 +392,13 @@ async function saveProject(event) {
 }
 
 async function removeProject(project) {
-  if (!confirm(`删除项目“${project.name}”吗？\n\n项目中的任务和问题会保留，并变为未分组。`)) return;
+  if (!confirm(`将项目“${project.name}”移到回收站吗？\n\n任务和问题会保留；恢复项目后会重新显示原有分组。`)) return;
   try {
     await api(`/api/projects/${encodeURIComponent(project.id)}`, { method: "DELETE" });
     if (state.project === project.id) state.project = "";
     if (state.issueProject === project.id) state.issueProject = "";
-    await loadProjects(true);
-    toast("项目已删除，原有内容已转为未分组");
+    await Promise.all([loadProjects(true), loadRecycleBin()]);
+    toast("项目已移到回收站");
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -240,6 +501,19 @@ async function assignSelectedTasksToProject() {
   finally { button.disabled = false; }
 }
 
+async function autoAssignExistingProjectTasks(project, button) {
+  if (!project.auto_assign_enabled || !project.auto_tags?.length) return;
+  button.disabled = true;
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(project.id)}/auto-assign`, {
+      method: "POST", body: "{}",
+    });
+    await loadProjects(true);
+    toast(result.assigned ? `已按标签归集 ${result.assigned} 个未分组任务` : "没有发现可归集的未分组任务");
+  } catch (error) { toast(error.message, "error"); }
+  finally { button.disabled = false; }
+}
+
 function renderProjects() {
   const list = $("#projectList");
   if (!list) return;
@@ -259,16 +533,30 @@ function renderProjects() {
     $("strong", main).textContent = project.name;
     $("small", main).textContent = project.description || "暂无项目说明";
     main.addEventListener("click", () => openProjectTasks(project));
+    const autoRule = document.createElement("button");
+    autoRule.type = "button";
+    autoRule.className = `project-auto-rule${project.auto_assign_enabled ? " is-enabled" : ""}`;
+    autoRule.textContent = project.auto_assign_enabled
+      ? (project.auto_tags?.length ? `自动归集 ${project.auto_tags.map(tag => `#${tag}`).join(" ")}` : "自动归集已开启 · 尚未选择标签")
+      : "标签自动归集已关闭";
+    autoRule.title = `设置“${project.name}”的标签自动归集`;
+    autoRule.addEventListener("click", () => editProject(project, true));
     const stats = document.createElement("div");
     stats.className = "project-card-stats";
     stats.innerHTML = `<span>任务 <strong>${project.task_count}</strong></span><span>已完成 <strong>${project.done_count}</strong></span><span>开放问题 <strong>${project.open_issue_count}</strong></span><span>附件 <strong>${project.attachment_count}</strong></span>`;
     const actions = document.createElement("div");
     actions.className = "project-card-actions";
     const addTasks = document.createElement("button"); addTasks.type = "button"; addTasks.className = "btn btn-sm btn-primary"; addTasks.textContent = "＋ 添加任务"; addTasks.addEventListener("click", () => openProjectTaskPicker(project));
-    const edit = document.createElement("button"); edit.type = "button"; edit.className = "btn btn-sm"; edit.textContent = "编辑"; edit.addEventListener("click", () => editProject(project));
+    actions.append(addTasks);
+    if (project.auto_assign_enabled && project.auto_tags?.length) {
+      const collect = document.createElement("button"); collect.type = "button"; collect.className = "btn btn-sm"; collect.textContent = "归集现有";
+      collect.addEventListener("click", () => autoAssignExistingProjectTasks(project, collect));
+      actions.append(collect);
+    }
+    const edit = document.createElement("button"); edit.type = "button"; edit.className = "btn btn-sm"; edit.textContent = "项目设置"; edit.addEventListener("click", () => editProject(project));
     const remove = document.createElement("button"); remove.type = "button"; remove.className = "btn btn-sm btn-danger"; remove.textContent = "删除"; remove.addEventListener("click", () => removeProject(project));
-    actions.append(addTasks, edit, remove);
-    card.append(main, stats, actions);
+    actions.append(edit, remove);
+    card.append(main, autoRule, stats, actions);
     list.append(card);
   }
   list.hidden = state.projects.length === 0;
@@ -324,6 +612,7 @@ function compareTaskPlacement(a, b) {
 }
 
 const priorityNames = { urgent: "紧急", high: "高", medium: "中", low: "低" };
+const taskStatusNames = { todo: "待处理", doing: "进行中", current: "当前进行", done: "已完成", archived: "已归档" };
 const issueStatusNames = { open: "待处理", investigating: "调查中", waiting: "等待外部", resolved: "已解决", converted: "已转任务", archived: "已归档" };
 const issueSeverityNames = { low: "较低", medium: "一般", high: "重要", blocking: "阻塞" };
 
@@ -352,6 +641,39 @@ function renderTasks() {
   renderActiveTimerBar();
   renderCompletionHistory();
   if (state.view === "calendar") renderCalendar();
+}
+
+function locateCreatedTask(taskOrId) {
+  const taskId = typeof taskOrId === "object" ? taskOrId?.id : taskOrId;
+  const task = state.tasks.find(item => item.id === taskId);
+  if (!task) return;
+
+  showView("tasks");
+  if (!visibleTasks().some(item => item.id === taskId)) {
+    state.status = "all";
+    state.priority = "";
+    state.tag = "";
+    state.project = "";
+    state.query = "";
+    $$(".filter-chip").forEach(item => item.classList.toggle("is-active", item.dataset.status === "all"));
+    $("#priorityFilter").value = "";
+    $("#tagFilter").value = "";
+    $("#projectFilter").value = "";
+    $("#searchInput").value = "";
+  }
+  renderTasks();
+
+  clearTimeout(state.createdTaskFocusTimer);
+  clearTimeout(state.createdTaskHighlightTimer);
+  state.createdTaskFocusTimer = setTimeout(() => {
+    const card = $$("#taskList .task-item, #kanbanBoard .task-item")
+      .find(item => item.dataset.id === taskId);
+    if (!card) return;
+    card.classList.add("is-newly-created");
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    $(".inline-status-select", card)?.focus({ preventScroll: true });
+    state.createdTaskHighlightTimer = setTimeout(() => card.classList.remove("is-newly-created"), 2600);
+  }, 100);
 }
 
 function renderCompletionHistory() {
@@ -487,6 +809,10 @@ function taskElement(task, context = "workspace") {
   badge.textContent = priorityNames[task.priority] || task.priority;
   meta.append(badge);
   meta.append(inlineStatusEditor(task));
+  const createdAt = metaSpan(`创建于 ${formatCreatedAt(task.created_at)}`);
+  createdAt.classList.add("task-created-at");
+  createdAt.title = task.created_at ? `完整创建时间：${new Date(task.created_at).toLocaleString("zh-CN")}` : "未记录创建时间";
+  meta.append(createdAt);
   if (task.project) {
     const project = document.createElement("button");
     project.type = "button";
@@ -532,7 +858,7 @@ function taskElement(task, context = "workspace") {
   timer.classList.add("timer-button");
   if (task.active_timer) timer.classList.add("is-running");
   const subtasks = actionButton(isSubtaskPanelExpanded(task) ? "收起子任务" : "管理子任务", "☷", () => toggleSubtasks(task.id));
-  const resources = actionButton("笔记与附件", "📎", () => openResourceModal(task));
+  const resources = actionButton("资料与操作记录", "📎", () => openResourceModal(task));
   const edit = actionButton("编辑", "✎", () => openTaskModal(task));
   const remove = actionButton("删除", "⌫", () => deleteTask(task));
   actions.append(timer, subtasks, resources, edit, remove);
@@ -965,6 +1291,7 @@ async function createTask(payload) {
     state.tasks.unshift(task);
     await loadTagHistory();
     renderTasks();
+    locateCreatedTask(task);
     toast("任务已加入清单");
     return task;
   } catch (error) { toast(error.message, "error"); return null; }
@@ -975,10 +1302,13 @@ async function smartCreateTask(text) {
   button.disabled = true;
   button.innerHTML = '<span class="spinner"></span><span class="btn-label">识别中</span>';
   try {
-    const result = await api("/api/tasks/smart", { method: "POST", body: JSON.stringify({ text, project_id: state.project || null }) });
+    const result = await api("/api/tasks/smart", { method: "POST", body: JSON.stringify({
+      text, project_id: $("#quickProject").value || null,
+    }) });
     state.tasks.unshift(result.task);
     await loadTagHistory();
     renderTasks();
+    locateCreatedTask(result.task);
     $("#quickTitle").value = "";
     const source = result.source === "deepseek" ? "DeepSeek 已识别并创建任务" : "已通过本地规则识别并创建任务";
     toast(source + (result.warning ? "（AI 暂不可用）" : ""));
@@ -993,11 +1323,21 @@ async function smartCreateTask(text) {
 async function manualQuickAdd() {
   const title = $("#quickTitle").value.trim();
   if (!title) return toast("请输入任务标题", "error");
+  const typedTags = $("#quickTags").value.split(/[,，]/).map(value => value.trim().replace(/^#/, "")).filter(Boolean);
+  const tags = [...new Set([...state.quickSelectedTags, ...typedTags])];
   const button = $("#quickManualButton");
   button.disabled = true;
   try {
-    const task = await createTask({ title, priority: "medium", project_id: state.project || null });
-    if (task) $("#quickTitle").value = "";
+    const task = await createTask({
+      title, priority: $("#quickPriority").value, tags, project_id: $("#quickProject").value || null,
+    });
+    if (task) {
+      $("#quickTitle").value = "";
+      $("#quickTags").value = "";
+      $("#quickPriority").value = "medium";
+      state.quickSelectedTags.clear();
+      renderQuickTagOptions();
+    }
   } finally { button.disabled = false; }
 }
 
@@ -1013,12 +1353,12 @@ async function updateTask(id, payload) {
 }
 
 async function deleteTask(task) {
-  if (!confirm(`确定删除“${task.title}”吗？此操作无法撤销。`)) return;
+  if (!confirm(`将“${task.title}”移到回收站吗？之后可以恢复。`)) return;
   try {
     await api(`/api/tasks/${encodeURIComponent(task.id)}`, { method: "DELETE" });
     state.tasks = state.tasks.filter(item => item.id !== task.id);
-    renderTasks();
-    toast("任务已删除");
+    renderTasks(); await loadRecycleBin();
+    toast("任务已移到回收站");
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -1077,14 +1417,14 @@ async function applyBatchChanges() {
 async function deleteSelectedTasks() {
   const count = state.selectedIds.size;
   if (!count) return toast("请先选择任务", "error");
-  if (!confirm(`确定删除选中的 ${count} 个任务吗？相关子任务和计时记录也会删除。`)) return;
+  if (!confirm(`将选中的 ${count} 个任务移到回收站吗？子任务、计时和附件都会保留。`)) return;
   try {
     const result = await api("/api/tasks/batch", {
       method: "POST", body: JSON.stringify({ ids: [...state.selectedIds], action: "delete" }),
     });
     state.selectedIds.clear();
-    await loadTasks();
-    toast(`已删除 ${result.deleted} 个任务`);
+    await Promise.all([loadTasks(), loadRecycleBin()]);
+    toast(`已将 ${result.deleted} 个任务移到回收站`);
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -1137,7 +1477,10 @@ function commandDefinitions() {
     { icon: "●", title: "前往完成记录", subtitle: "查看今天以前完成的任务", keywords: "已完成 历史 记录 completed history", run: () => showView("history") },
     { icon: "◇", title: "前往问题记录", subtitle: "查看尚未解决的问题", keywords: "问题 issues", run: () => showView("issues") },
     { icon: "◆", title: "前往项目中心", subtitle: "管理项目分组", keywords: "项目 projects", run: () => showView("projects") },
+    { icon: "▥", title: "前往数据仪表盘", subtitle: "查看趋势、时间和项目进度", keywords: "数据 仪表盘 dashboard 统计", run: () => showView("dashboard") },
+    { icon: "♲", title: "前往回收站", subtitle: "恢复或彻底删除内容", keywords: "回收站 删除 恢复 recycle", run: () => showView("recycle") },
     { icon: "▤", title: "前往每日总结", subtitle: "生成或确认今日总结", keywords: "总结 summary", run: () => showView("summary") },
+    { icon: "▧", title: "前往周期报告", subtitle: "生成周报或月报", keywords: "周报 月报 周期 报告 weekly monthly report", run: () => showView("periodReport") },
     { icon: "▦", title: "前往日历", subtitle: "查看任务与总结日历", keywords: "日历 calendar", run: () => showView("calendar") },
     { icon: "✦", title: "前往 Agent 工作台", subtitle: "使用多 Agent 智能规划", keywords: "agent 规划 ai", run: () => showView("agents") },
     { icon: "⇩", title: "导出数据报告", subtitle: "Markdown、CSV 或 PDF", keywords: "导出 export pdf csv markdown", run: () => showView("settings") },
@@ -1227,6 +1570,7 @@ function openResourceModal(task) {
   $("#resourceNotes").value = task.notes || "";
   $("#resourceSaveStatus").textContent = "";
   renderResourceAttachments(task);
+  loadTaskActivities();
   $("#resourceModal").hidden = false;
   document.body.style.overflow = "hidden";
 }
@@ -1234,6 +1578,7 @@ function openResourceModal(task) {
 function closeResourceModal() {
   $("#resourceModal").hidden = true;
   state.resourceTaskId = null;
+  state.taskActivities = [];
   document.body.style.overflow = "";
 }
 
@@ -1344,6 +1689,7 @@ async function saveResourceNotes() {
     replaceTask(updated);
     renderTasks();
     $("#resourceSaveStatus").textContent = "笔记已保存";
+    await loadTaskActivities();
   } catch (error) { toast(error.message, "error"); $("#resourceSaveStatus").textContent = ""; }
   finally { button.disabled = false; }
 }
@@ -1374,6 +1720,7 @@ async function uploadResourceFiles(files) {
     renderTasks();
     renderResourceAttachments(updated);
     $("#resourceSaveStatus").textContent = `已添加 ${files.length} 个文件`;
+    await loadTaskActivities();
   } catch (error) { toast(error.message, "error"); $("#resourceSaveStatus").textContent = ""; }
   finally { $("#resourceFiles").value = ""; }
 }
@@ -1424,6 +1771,7 @@ async function addResourceLink(event) {
     renderResourceAttachments(updated);
     event.target.reset();
     $("#resourceSaveStatus").textContent = "链接已添加";
+    await loadTaskActivities();
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -1435,6 +1783,7 @@ async function removeAttachment(attachment) {
     renderTasks();
     renderResourceAttachments(updated);
     $("#resourceSaveStatus").textContent = "附件已删除";
+    await loadTaskActivities();
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -1470,6 +1819,7 @@ async function loadTagHistory() {
     renderTagSuggestions();
     renderTagLibrary();
     renderTaskTagPicker();
+    renderProjectAutoTags();
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -1511,6 +1861,65 @@ function renderTagSuggestions() {
     option.label = tag.usage_count ? `${tag.usage_count} 个任务使用` : "历史标签";
     suggestions.append(option);
   }
+  renderQuickTagOptions();
+}
+
+async function loadTaskActivities() {
+  const task = currentResourceTask();
+  if (!task) return;
+  try {
+    state.taskActivities = await api(`/api/tasks/${encodeURIComponent(task.id)}/activities`);
+    renderTaskActivities();
+  } catch (error) { toast(error.message, "error"); }
+}
+
+function renderTaskActivities() {
+  const root = $("#taskActivityList");
+  root.replaceChildren();
+  const icons = {
+    created: "＋", updated: "✎", status_changed: "◐", priority_changed: "!", notes_updated: "▤",
+    attachment_added: "📎", attachment_deleted: "×", subtask_added: "☑", subtask_updated: "☑",
+    subtask_completed: "✓", subtask_reopened: "↺", subtask_deleted: "×", timer_started: "▶",
+    timer_stopped: "■", project_auto_assigned: "◆", deleted: "♲", restored: "↺",
+  };
+  for (const activity of state.taskActivities) {
+    const item = document.createElement("article");
+    item.className = `task-activity-item activity-${activity.action}`;
+    const mark = document.createElement("span");
+    mark.className = "task-activity-mark";
+    mark.textContent = icons[activity.action] || "•";
+    const body = document.createElement("div");
+    const text = document.createElement("p"); text.textContent = activity.content;
+    const time = document.createElement("time"); time.dateTime = activity.created_at; time.textContent = formatDate(activity.created_at);
+    body.append(text, time); item.append(mark, body); root.append(item);
+  }
+  $("#taskActivityEmpty").hidden = state.taskActivities.length !== 0;
+  root.hidden = state.taskActivities.length === 0;
+}
+
+function renderQuickTagOptions() {
+  const select = $("#quickTagSelect");
+  const selectedRoot = $("#quickSelectedTags");
+  if (!select || !selectedRoot) return;
+  select.replaceChildren(new Option("选择标签…", ""));
+  for (const tag of state.tagHistory) {
+    if ([...state.quickSelectedTags].some(name => name.toLocaleLowerCase() === tag.name.toLocaleLowerCase())) continue;
+    select.append(new Option(tag.name, tag.name));
+  }
+  selectedRoot.replaceChildren();
+  for (const tag of state.quickSelectedTags) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "quick-selected-tag";
+    chip.textContent = `#${tag} ×`;
+    chip.title = `移除标签 ${tag}`;
+    chip.addEventListener("click", () => {
+      state.quickSelectedTags.delete(tag);
+      renderQuickTagOptions();
+    });
+    selectedRoot.append(chip);
+  }
+  selectedRoot.hidden = state.quickSelectedTags.size === 0;
 }
 
 function renderTagLibrary() {
@@ -1563,7 +1972,7 @@ function closeTagManager() {
 
 function showView(view) {
   state.view = view;
-  for (const name of ["tasks", "history", "issues", "summary", "calendar", "projects", "agents", "settings"]) $(`#${name}View`).hidden = name !== view;
+  for (const name of ["tasks", "history", "issues", "summary", "periodReport", "calendar", "projects", "dashboard", "recycle", "agents", "settings"]) $(`#${name}View`).hidden = name !== view;
   $("#searchBox").hidden = view !== "tasks";
   $("#newTaskTop").hidden = view !== "tasks";
   $$(".nav-item[data-view]").forEach(item => item.classList.toggle("is-active", item.dataset.view === view));
@@ -1573,7 +1982,10 @@ function showView(view) {
   if (view === "projects") renderProjects();
   if (view === "history") renderCompletionHistory();
   if (view === "summary") loadDailySummary();
+  if (view === "periodReport") loadPeriodReport();
   if (view === "calendar") loadCalendarSummaries();
+  if (view === "dashboard") loadDashboard();
+  if (view === "recycle") loadRecycleBin();
   $("#appShell").classList.remove("is-sidebar-open");
 }
 
@@ -1658,6 +2070,11 @@ async function planObjective(event) {
   if (!selected.length) return toast("请至少选择一位 Agent", "error");
   appendMessage(objective, true);
   const constraints = [];
+  const projectId = $("#planProject").value || null;
+  const sharedTags = [...new Set($("#planTags").value.split(/[,，]/).map(value => value.trim().replace(/^#/, "")).filter(Boolean))];
+  const selectedProject = state.projects.find(project => project.id === projectId);
+  if (selectedProject) constraints.push(`所有任务统一加入项目：${selectedProject.name}`);
+  if (sharedTags.length) constraints.push(`所有任务统一标签：${sharedTags.map(tag => `#${tag}`).join("、")}`);
   if ($("#planDeadline").value) constraints.push(`期望完成日期：${$("#planDeadline").value}`);
   if ($("#planDailyMinutes").value) constraints.push(`每天可投入：${$("#planDailyMinutes").value} 分钟`);
   const planningObjective = constraints.length ? `${objective}\n执行约束：${constraints.join("；")}` : objective;
@@ -1667,9 +2084,13 @@ async function planObjective(event) {
   $("#agentStatus").textContent = "专家协作中…";
   $$("#agentList .agent-card").forEach(card => card.classList.add("is-active"));
   try {
-    const result = await api("/api/ai/plan", { method: "POST", body: JSON.stringify({ objective: planningObjective, agents: selected, create_tasks: true }) });
+    const result = await api("/api/ai/plan", { method: "POST", body: JSON.stringify({
+      objective: planningObjective, agents: selected, create_tasks: true,
+      project_id: projectId, shared_tags: sharedTags,
+    }) });
     appendPlan(result);
     await loadTasks();
+    if (result.created_tasks?.length) locateCreatedTask(result.created_tasks[0]);
     $("#agentStatus").textContent = "规划完成";
     toast("智能计划已生成并加入任务");
   } catch (error) {
@@ -1930,6 +2351,117 @@ function updateSummaryGenerateAvailability() {
   $("#confirmSummary").disabled = !hasContent;
 }
 
+function isoWeekKey(value = new Date()) {
+  const date = new Date(Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()));
+  const day = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - day);
+  const yearStart = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  const week = Math.ceil((((date - yearStart) / 86400000) + 1) / 7);
+  return `${date.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+
+function currentPeriodKey() {
+  return state.periodReportType === "week" ? $("#periodWeek").value : $("#periodMonth").value;
+}
+
+async function loadPeriodReport() {
+  const key = currentPeriodKey();
+  if (!key) return;
+  $("#periodReportUpdated").textContent = "正在读取周期数据…";
+  try {
+    const report = await api(`/api/period-report?type=${encodeURIComponent(state.periodReportType)}&key=${encodeURIComponent(key)}`);
+    renderPeriodReport(report);
+  } catch (error) {
+    toast(error.message, "error");
+    $("#periodReportUpdated").textContent = "读取失败";
+  }
+}
+
+function appendPeriodSourceGroup(root, title, entries) {
+  if (!entries.length) return;
+  const section = document.createElement("section"); section.className = "period-source-group";
+  const heading = document.createElement("h3"); heading.textContent = `${title} · ${entries.length}`;
+  const list = document.createElement("div"); list.className = "period-source-list";
+  for (const entry of entries.slice(0, 14)) {
+    const item = document.createElement("article");
+    const name = document.createElement("strong"); name.textContent = entry.title;
+    const meta = document.createElement("span"); meta.textContent = entry.meta || "";
+    item.append(name, meta); list.append(item);
+  }
+  if (entries.length > 14) {
+    const more = document.createElement("small"); more.textContent = `另有 ${entries.length - 14} 条已纳入报告生成`; list.append(more);
+  }
+  section.append(heading, list); root.append(section);
+}
+
+function renderStructuredReport(root, outline, details) {
+  root.replaceChildren();
+  if (!outline.length && !details) {
+    const empty = document.createElement("p"); empty.textContent = "当前周期尚未生成报告。"; root.append(empty); return;
+  }
+  if (outline.length) {
+    const section = document.createElement("section"); section.className = "summary-ai-section summary-outline-section";
+    const title = document.createElement("h3"); title.textContent = "阶段大纲";
+    const list = document.createElement("ol"); list.className = "summary-outline-list";
+    for (const point of outline) { const item = document.createElement("li"); item.textContent = point; list.append(item); }
+    section.append(title, list); root.append(section);
+  }
+  if (details) {
+    const section = document.createElement("section"); section.className = "summary-ai-section summary-details-section";
+    const title = document.createElement("h3"); title.textContent = "详细报告";
+    const text = document.createElement("div"); text.className = "summary-ai-text"; text.textContent = details;
+    section.append(title, text); root.append(section);
+  }
+}
+
+function renderPeriodReport(report) {
+  state.periodReport = report;
+  $("#periodCompletedCount").textContent = report.stats.completed_items;
+  $("#periodCompletedHint").textContent = `${report.stats.completed_tasks} 个任务 · ${report.stats.completed_subtasks} 个子任务`;
+  $("#periodTime").textContent = humanMinutes(report.stats.total_seconds);
+  $("#periodIssueCount").textContent = report.stats.issue_count;
+  $("#periodIssueHint").textContent = `已解决或归档 ${report.stats.resolved_issues} 条`;
+  $("#periodSummaryCount").textContent = report.stats.summary_count;
+  $("#periodSourceTitle").textContent = report.type === "week" ? "本周数据来源" : "本月数据来源";
+  $("#periodRange").textContent = `${report.label} · ${report.start_date} 至 ${report.end_date}`;
+  $("#periodReportUpdated").textContent = report.updated_at
+    ? `报告更新于 ${formatDate(report.updated_at)} · 再次生成将覆盖`
+    : "生成后会自动保存，重复生成将覆盖旧版本";
+  const root = $("#periodSourceGroups"); root.replaceChildren();
+  const completionEntries = [
+    ...report.tasks.map(task => ({ title: task.title, meta: [task.project?.name, task.solution ? "含解决过程" : "", task.period_actual_seconds ? humanMinutes(task.period_actual_seconds) : ""].filter(Boolean).join(" · ") })),
+    ...report.subtasks.map(item => ({ title: item.title, meta: `子任务 · ${item.parent_task_title}${item.project_name ? ` · ${item.project_name}` : ""}` })),
+  ];
+  appendPeriodSourceGroup(root, "完成事项", completionEntries);
+  appendPeriodSourceGroup(root, "已确认每日总结", report.summaries.map(item => ({ title: item.date, meta: item.outline?.[0] || item.manual_notes || "已确认总结" })));
+  appendPeriodSourceGroup(root, "问题记录", report.issues.map(issue => ({ title: issue.content.split("\n")[0], meta: `${issueStatusNames[issue.status] || issue.status}${issue.solution ? " · 含解决方案" : ""}` })));
+  appendPeriodSourceGroup(root, "时间投入", report.time_entries.map(item => ({ title: item.title, meta: `${humanMinutes(item.seconds)} · ${taskStatusNames[item.status] || item.status}` })));
+  $("#periodSourceEmpty").hidden = root.children.length !== 0;
+  renderStructuredReport($("#periodAiReport"), report.ai_outline || [], report.ai_details || "");
+  $("#generatePeriodReport").disabled = root.children.length === 0;
+}
+
+async function generatePeriodReport() {
+  const key = currentPeriodKey();
+  if (!key) return toast("请选择报告周期", "error");
+  const button = $("#generatePeriodReport"); button.disabled = true; button.innerHTML = '<span class="spinner"></span>生成中';
+  try {
+    const report = await api("/api/period-report", {
+      method: "POST", body: JSON.stringify({ type: state.periodReportType, key, generate_ai: true }),
+    });
+    renderPeriodReport(report); toast(`${report.type === "week" ? "周报" : "月报"}已生成并保存`);
+  } catch (error) { toast(error.message, "error"); }
+  finally { button.disabled = false; button.textContent = "✦ 生成报告"; }
+}
+
+function setPeriodReportType(type) {
+  state.periodReportType = type === "month" ? "month" : "week";
+  $$('[data-report-type]').forEach(button => button.classList.toggle("is-active", button.dataset.reportType === state.periodReportType));
+  $("#periodWeek").hidden = state.periodReportType !== "week";
+  $("#periodMonth").hidden = state.periodReportType !== "month";
+  loadPeriodReport();
+}
+
 async function loadIssues() {
   try {
     state.issues = await api("/api/daily-issues");
@@ -2169,6 +2701,7 @@ async function convertDailyIssue(issue, button) {
     replaceTask(result.task);
     renderTasks();
     await loadIssues();
+    locateCreatedTask(result.task);
     toast("问题已转为待办任务");
   } catch (error) { toast(error.message, "error"); button.disabled = false; button.textContent = "转为任务"; }
 }
@@ -2457,16 +2990,19 @@ function updateIssueBatchBar() {
 async function runIssueBatch(action) {
   const ids = [...state.issueSelectedIds];
   if (!ids.length) return toast("请先选择问题记录", "error");
-  if (action === "delete" && !confirm(`删除选中的 ${ids.length} 条问题记录吗？`)) return;
+  if (action === "delete" && !confirm(`将选中的 ${ids.length} 条问题记录移到回收站吗？`)) return;
   try {
     const result = await api("/api/daily-issues/batch", { method: "POST", body: JSON.stringify({
       ids, action, changes: { status: $("#issueBatchStatus").value, severity: $("#issueBatchSeverity").value,
         add_tag: $("#issueBatchTag").value.trim() },
     }) });
     state.issueSelectedIds.clear();
-    if (result.tasks?.length) await loadTasks();
-    await loadIssues();
-    toast(action === "convert" ? `已转换 ${result.converted} 条问题` : action === "delete" ? `已删除 ${result.deleted} 条记录` : `已更新 ${result.updated} 条记录`);
+    if (result.tasks?.length) {
+      await loadTasks();
+      locateCreatedTask(result.tasks[0]);
+    }
+    await Promise.all([loadIssues(), action === "delete" ? loadRecycleBin() : Promise.resolve()]);
+    toast(action === "convert" ? `已转换 ${result.converted} 条问题` : action === "delete" ? `已将 ${result.deleted} 条记录移到回收站` : `已更新 ${result.updated} 条记录`);
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -2479,11 +3015,11 @@ function openIssueTask(taskId) {
 
 async function removeDailyIssue(issue) {
   const taskHint = issue.is_converted ? "\n\n已经生成的待办任务会保留。" : "";
-  if (!confirm(`删除这条问题记录吗？\n\n${issue.content}${taskHint}`)) return;
+  if (!confirm(`将这条问题记录移到回收站吗？\n\n${issue.content}${taskHint}`)) return;
   try {
     await api(`/api/daily-issues/${encodeURIComponent(issue.id)}`, { method: "DELETE" });
-    await loadIssues();
-    toast("问题记录已删除");
+    await Promise.all([loadIssues(), loadRecycleBin()]);
+    toast("问题记录已移到回收站");
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -2556,6 +3092,14 @@ function bindEvents() {
     if (text) await smartCreateTask(text);
   });
   $("#quickManualButton").addEventListener("click", manualQuickAdd);
+  $("#quickTagSelect").addEventListener("change", event => {
+    const tag = event.target.value;
+    if (tag) state.quickSelectedTags.add(tag);
+    renderQuickTagOptions();
+  });
+  $("#quickTags").addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); manualQuickAdd(); }
+  });
   $("#taskForm").addEventListener("submit", async event => {
     event.preventDefault();
     const desiredStatus = $("#taskStatus").value;
@@ -2577,8 +3121,10 @@ function bindEvents() {
       saved = await setTaskStatus(saved, desiredStatus);
     }
     if (saved) {
-      if (state.editingId) toast("任务已更新");
+      const wasEditing = Boolean(state.editingId);
+      if (wasEditing) toast("任务已更新");
       closeTaskModal();
+      if (!wasEditing) locateCreatedTask(saved);
     }
   });
   $$("[data-close]").forEach(button => button.addEventListener("click", closeTaskModal));
@@ -2590,6 +3136,7 @@ function bindEvents() {
   $("#imagePreviewZoom").addEventListener("click", toggleImagePreviewZoom);
   $("#imagePreviewImage").addEventListener("dblclick", toggleImagePreviewZoom);
   $("#saveTaskNotes").addEventListener("click", saveResourceNotes);
+  $("#refreshTaskActivities").addEventListener("click", loadTaskActivities);
   $("#resourceFiles").addEventListener("change", event => uploadResourceFiles([...event.target.files]));
   $("#imagePasteZone").addEventListener("click", event => event.currentTarget.focus());
   $("#resourceModal").addEventListener("paste", pasteResourceImages);
@@ -2633,6 +3180,15 @@ function bindEvents() {
   $("#settingsForm").addEventListener("submit", saveSettings);
   $("#projectForm").addEventListener("submit", saveProject);
   $("#cancelProjectEdit").addEventListener("click", resetProjectForm);
+  $("#projectAutoAssignEnabled").addEventListener("change", updateProjectAutoSettingsState);
+  $("#projectAutoTagSelect").addEventListener("change", event => addProjectAutoTag(event.target.value));
+  $("#addProjectAutoTag").addEventListener("click", () => addProjectAutoTag($("#projectAutoTagInput").value));
+  $("#projectAutoTagInput").addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); addProjectAutoTag(event.currentTarget.value); }
+  });
+  $("#refreshDashboard").addEventListener("click", loadDashboard);
+  $("#recycleFilter").addEventListener("change", event => { state.recycleFilter = event.target.value; renderRecycleBin(); });
+  $("#emptyRecycleBin").addEventListener("click", emptyRecycleBin);
   $$('[data-close-project-tasks]').forEach(button => button.addEventListener("click", closeProjectTaskPicker));
   $("#projectTaskModal").addEventListener("click", event => { if (event.target === $("#projectTaskModal")) closeProjectTaskPicker(); });
   $("#projectTaskSearch").addEventListener("input", renderProjectTaskPicker);
@@ -2687,6 +3243,10 @@ function bindEvents() {
     closeIssueDetail();
   });
   $("#generateSummary").addEventListener("click", () => saveDailySummary(true));
+  $$('[data-report-type]').forEach(button => button.addEventListener("click", () => setPeriodReportType(button.dataset.reportType)));
+  $("#periodWeek").addEventListener("change", loadPeriodReport);
+  $("#periodMonth").addEventListener("change", loadPeriodReport);
+  $("#generatePeriodReport").addEventListener("click", generatePeriodReport);
   $("#calendarPrev").addEventListener("click", () => moveCalendarMonth(-1));
   $("#calendarNext").addEventListener("click", () => moveCalendarMonth(1));
   $("#calendarToday").addEventListener("click", () => {
@@ -2736,8 +3296,14 @@ async function init() {
   $("#listViewButton").classList.toggle("is-active", state.taskLayout === "list");
   $("#boardViewButton").classList.toggle("is-active", state.taskLayout === "board");
   $("#issueDate").value = localDay();
+  $("#periodWeek").value = isoWeekKey();
+  $("#periodMonth").value = localDay().slice(0, 7);
   bindEvents();
-  await Promise.all([loadTasks(), loadAgents(), loadTagHistory(), loadIssues(), loadProjects()]);
+  await Promise.all([loadTasks(), loadAgents(), loadTagHistory(), loadIssues(), loadProjects(), loadRecycleBin()]);
+  const requestedView = new URLSearchParams(location.search).get("view");
+  if (["tasks", "history", "issues", "summary", "periodReport", "calendar", "projects", "dashboard", "recycle", "agents", "settings"].includes(requestedView)) {
+    showView(requestedView);
+  }
 }
 
 init();

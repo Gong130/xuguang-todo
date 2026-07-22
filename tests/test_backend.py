@@ -235,6 +235,29 @@ class BackendAPITests(unittest.TestCase):
         duplicate = backend.insert_generated_tasks([{"title": title}])
         self.assertEqual(duplicate, [])
 
+        status, project = self.request("POST", "/api/projects", {
+            "name": "多 Agent 统一归组项目", "color": "#7c3aed",
+        })
+        self.assertEqual(status, 201)
+        planned = {
+            "objective": "批量归组验证",
+            "plan": {"summary": "已拆解", "tasks": [
+                {"title": "统一归组任务甲", "tags": ["原标签"]},
+                {"title": "统一归组任务乙", "tags": []},
+            ]},
+            "agents": [], "errors": {},
+        }
+        with mock.patch.object(backend, "run_multi_agent", return_value=planned):
+            status, result = self.request("POST", "/api/ai/plan", {
+                "objective": "批量归组验证", "create_tasks": True,
+                "project_id": project["id"], "shared_tags": ["同批计划", "#本月"],
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(len(result["created_tasks"]), 2)
+        self.assertTrue(all(task["project_id"] == project["id"] for task in result["created_tasks"]))
+        self.assertTrue(all({"同批计划", "本月"}.issubset(task["tags"]) for task in result["created_tasks"]))
+        self.assertIn("原标签", result["created_tasks"][0]["tags"])
+
     def test_smart_quick_add_and_local_fallback(self) -> None:
         parsed = backend.local_quick_parse("明天下午3点完成周报 #工作 高优先级 预计30分钟")
         self.assertEqual(parsed["title"], "完成周报")
@@ -304,12 +327,19 @@ class BackendAPITests(unittest.TestCase):
         summary_date = "2030-05-18"
         status, task = self.request("POST", "/api/tasks", {
             "title": "完成每日复盘功能",
+            "description": "接通今日完成数据、总结生成与日历确认链路。",
+            "solution": "先聚合当天任务和子任务，再生成结构化大纲与详细内容。",
+            "ai_notes": "注意只总结今日事实",
             "status": "done",
             "priority": "high",
             "estimated_minutes": 45,
             "completed_at": summary_date + "T19:30:00+08:00",
         })
         self.assertEqual(status, 201)
+        status, task = self.request("PATCH", f"/api/tasks/{task['id']}/notes", {
+            "content": "联调时验证了重复确认会覆盖原记录。",
+        })
+        self.assertEqual(status, 200)
 
         status, summary = self.request("GET", f"/api/daily-summary?date={summary_date}")
         self.assertEqual(status, 200)
@@ -334,6 +364,12 @@ class BackendAPITests(unittest.TestCase):
         self.assertIsNone(summary["confirmed_at"])
         ai_messages = chat.call_args.args[0]
         self.assertNotIn("tomorrow_plan", ai_messages[1]["content"])
+        prompt_data = json.loads(ai_messages[1]["content"])
+        ai_task = prompt_data["completed_tasks"][0]
+        self.assertIn("接通今日完成数据", ai_task["description"])
+        self.assertIn("结构化大纲", ai_task["solution_or_process"])
+        self.assertIn("重复确认", ai_task["notes"])
+        self.assertEqual(ai_task["ai_notes"], "注意只总结今日事实")
 
         status, saved = self.request("GET", f"/api/daily-summary?date={summary_date}")
         self.assertEqual(status, 200)
@@ -479,6 +515,17 @@ class BackendAPITests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, reopened = self.request("GET", "/api/daily-summary?date=2030-05-22")
         reopened_issue = next(item for item in reopened["issues"] if item["id"] == issue["id"])
+        self.assertEqual(reopened_issue["status"], "converted")
+        self.assertEqual(reopened_issue["converted_task_id"], converted["task"]["id"])
+        status, recycle = self.request("GET", "/api/recycle-bin")
+        self.assertTrue(any(item["id"] == converted["task"]["id"] for item in recycle["items"]))
+        status, _ = self.request("POST", f"/api/recycle-bin/task/{converted['task']['id']}/restore", {})
+        self.assertEqual(status, 200)
+        status, _ = self.request("DELETE", f"/api/tasks/{converted['task']['id']}")
+        status, _ = self.request("DELETE", f"/api/recycle-bin/task/{converted['task']['id']}")
+        self.assertEqual(status, 200)
+        status, reopened = self.request("GET", "/api/daily-summary?date=2030-05-22")
+        reopened_issue = next(item for item in reopened["issues"] if item["id"] == issue["id"])
         self.assertEqual(reopened_issue["status"], "open")
         self.assertIsNone(reopened_issue["converted_task_id"])
 
@@ -544,10 +591,94 @@ class BackendAPITests(unittest.TestCase):
         status, _ = self.request("DELETE", f"/api/projects/{project_id}")
         self.assertEqual(status, 200)
         status, tasks = self.request("GET", "/api/tasks")
-        self.assertIsNone(next(item for item in tasks if item["id"] == task["id"])["project_id"])
-        self.assertIsNone(next(item for item in tasks if item["id"] == tagged_task["id"])["project_id"])
+        self.assertEqual(next(item for item in tasks if item["id"] == task["id"])["project_id"], project_id)
+        self.assertIsNone(next(item for item in tasks if item["id"] == task["id"])["project"])
+        self.assertEqual(next(item for item in tasks if item["id"] == tagged_task["id"])["project_id"], project_id)
         status, issues = self.request("GET", "/api/daily-issues?status=all")
-        self.assertIsNone(next(item for item in issues if item["id"] == issue["id"])["project_id"])
+        self.assertEqual(next(item for item in issues if item["id"] == issue["id"])["project_id"], project_id)
+        status, recycle = self.request("GET", "/api/recycle-bin")
+        self.assertTrue(any(item["type"] == "project" and item["id"] == project_id for item in recycle["items"]))
+        status, _ = self.request("POST", f"/api/recycle-bin/project/{project_id}/restore", {})
+        self.assertEqual(status, 200)
+        status, tasks = self.request("GET", "/api/tasks")
+        self.assertEqual(next(item for item in tasks if item["id"] == task["id"])["project"]["name"], "发布项目")
+        status, _ = self.request("DELETE", f"/api/projects/{project_id}")
+        status, _ = self.request("DELETE", f"/api/recycle-bin/project/{project_id}")
+        self.assertEqual(status, 200)
+        status, tasks = self.request("GET", "/api/tasks")
+        self.assertIsNone(next(item for item in tasks if item["id"] == task["id"])["project_id"])
+
+    def test_project_tag_auto_assignment_toggle_and_existing_collection(self) -> None:
+        status, existing = self.request("POST", "/api/tasks", {
+            "title": "补充历史文档", "tags": ["文档"],
+        })
+        self.assertEqual(status, 201)
+        self.assertIsNone(existing["project_id"])
+
+        status, broad = self.request("POST", "/api/projects", {
+            "name": "发布事项", "color": "#2563eb", "auto_tags": ["发布"],
+            "auto_assign_enabled": True,
+        })
+        self.assertEqual(status, 201)
+        self.assertTrue(broad["auto_assign_enabled"])
+        self.assertEqual(broad["auto_tags"], ["发布"])
+        status, specific = self.request("POST", "/api/projects", {
+            "name": "发布文档", "color": "#7c3aed", "auto_tags": ["发布", "文档"],
+            "auto_assign_enabled": True,
+        })
+        self.assertEqual(status, 201)
+
+        status, matched = self.request("POST", "/api/tasks", {
+            "title": "编写新版发布说明", "tags": ["发布", "文档"],
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(matched["project_id"], specific["id"])
+        status, activities = self.request("GET", f"/api/tasks/{matched['id']}/activities")
+        self.assertEqual(status, 200)
+        self.assertTrue(any(item["action"] == "project_auto_assigned" for item in activities))
+
+        status, broad_only = self.request("POST", "/api/tasks", {
+            "title": "准备发布检查", "tags": ["发布"],
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(broad_only["project_id"], broad["id"])
+
+        status, manual = self.request("POST", "/api/tasks", {
+            "title": "手动指定项目", "tags": ["发布", "文档"], "project_id": broad["id"],
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(manual["project_id"], broad["id"])
+
+        status, later_tagged = self.request("POST", "/api/tasks", {"title": "稍后补标签"})
+        self.assertEqual(status, 201)
+        status, later_tagged = self.request("PATCH", f"/api/tasks/{later_tagged['id']}", {
+            "tags": ["发布", "文档"],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(later_tagged["project_id"], specific["id"])
+
+        status, specific = self.request("PATCH", f"/api/projects/{specific['id']}", {
+            "auto_assign_enabled": False,
+        })
+        self.assertEqual(status, 200)
+        self.assertFalse(specific["auto_assign_enabled"])
+        self.assertEqual(specific["auto_tags"], ["发布", "文档"])
+        status, while_disabled = self.request("POST", "/api/tasks", {
+            "title": "关闭期间新增的文档", "tags": ["文档"],
+        })
+        self.assertEqual(status, 201)
+        self.assertIsNone(while_disabled["project_id"])
+
+        status, specific = self.request("PATCH", f"/api/projects/{specific['id']}", {
+            "auto_assign_enabled": True,
+        })
+        self.assertEqual(status, 200)
+        status, collected = self.request("POST", f"/api/projects/{specific['id']}/auto-assign", {})
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(collected["assigned"], 2)
+        self.assertTrue({existing["id"], while_disabled["id"]}.issubset(set(collected["task_ids"])))
+        self.request("PATCH", f"/api/projects/{broad['id']}", {"auto_assign_enabled": False})
+        self.request("PATCH", f"/api/projects/{specific['id']}", {"auto_assign_enabled": False})
 
     def test_issue_management_details_analysis_attachments_links_and_batch(self) -> None:
         status, related_task = self.request("POST", "/api/tasks", {"title": "跟进客户授权"})
@@ -659,6 +790,128 @@ class BackendAPITests(unittest.TestCase):
             "ids": [second["id"]], "action": "delete",
         })
         self.assertEqual(batch["deleted"], 1)
+
+    def test_recycle_bin_restores_task_details_and_dashboard_aggregates(self) -> None:
+        status, task = self.request("POST", "/api/tasks", {
+            "title": "回收站完整恢复验证", "description": "保留详细说明", "solution": "保留解决过程",
+            "priority": "urgent", "estimated_minutes": 30, "tags": ["回收站验证"],
+        })
+        self.assertEqual(status, 201)
+        task_id = task["id"]
+        status, task = self.request("POST", f"/api/tasks/{task_id}/subtasks", {"title": "保留子任务"})
+        self.assertEqual(status, 201)
+        status, task = self.request("PATCH", f"/api/tasks/{task_id}/notes", {"content": "保留任务笔记"})
+        self.assertEqual(status, 200)
+        status, task = self.request("POST", f"/api/tasks/{task_id}/attachments", {
+            "kind": "link", "name": "保留附件链接", "url": "https://example.com/recycle",
+        })
+        self.assertEqual(status, 201)
+
+        status, _ = self.request("DELETE", f"/api/tasks/{task_id}")
+        self.assertEqual(status, 200)
+        status, tasks = self.request("GET", "/api/tasks")
+        self.assertFalse(any(item["id"] == task_id for item in tasks))
+        status, recycle = self.request("GET", "/api/recycle-bin")
+        self.assertEqual(status, 200)
+        self.assertTrue(any(item["type"] == "task" and item["id"] == task_id for item in recycle["items"]))
+
+        status, _ = self.request("POST", f"/api/recycle-bin/task/{task_id}/restore", {})
+        self.assertEqual(status, 200)
+        status, tasks = self.request("GET", "/api/tasks")
+        restored = next(item for item in tasks if item["id"] == task_id)
+        self.assertEqual(restored["description"], "保留详细说明")
+        self.assertEqual(restored["solution"], "保留解决过程")
+        self.assertEqual(restored["notes"], "保留任务笔记")
+        self.assertEqual(restored["subtasks"][0]["title"], "保留子任务")
+        self.assertEqual(restored["attachments"][0]["name"], "保留附件链接")
+
+        status, dashboard = self.request("GET", "/api/dashboard")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(dashboard["counts"]["open_tasks"], 1)
+        self.assertEqual(len(dashboard["trend"]), 7)
+        self.assertTrue(any(tag["name"] == "回收站验证" for tag in dashboard["top_tags"]))
+        self.assertIn("urgent", dashboard["priorities"])
+
+    def test_task_activity_timeline_records_and_restores_history(self) -> None:
+        status, task = self.request("POST", "/api/tasks", {"title": "验证任务操作时间线"})
+        self.assertEqual(status, 201)
+        task_id = task["id"]
+        status, task = self.request("PATCH", f"/api/tasks/{task_id}", {"status": "doing", "priority": "high"})
+        self.assertEqual(status, 200)
+        status, task = self.request("PATCH", f"/api/tasks/{task_id}/notes", {"content": "补充过程记录"})
+        status, task = self.request("POST", f"/api/tasks/{task_id}/subtasks", {"title": "检查时间线"})
+        subtask_id = task["subtasks"][0]["id"]
+        status, task = self.request("PATCH", f"/api/subtasks/{subtask_id}", {"is_completed": True})
+        status, task = self.request("POST", f"/api/tasks/{task_id}/attachments", {
+            "kind": "link", "name": "时间线参考", "url": "https://example.com/timeline",
+        })
+        self.assertEqual(status, 201)
+
+        status, activities = self.request("GET", f"/api/tasks/{task_id}/activities")
+        self.assertEqual(status, 200)
+        actions = {item["action"] for item in activities}
+        self.assertTrue({"created", "updated", "notes_updated", "subtask_added", "subtask_completed", "attachment_added"}.issubset(actions))
+        self.assertTrue(any("优先级" in item["content"] for item in activities))
+
+        status, _ = self.request("DELETE", f"/api/tasks/{task_id}")
+        status, _ = self.request("POST", f"/api/recycle-bin/task/{task_id}/restore", {})
+        self.assertEqual(status, 200)
+        status, activities = self.request("GET", f"/api/tasks/{task_id}/activities")
+        self.assertEqual([item["action"] for item in activities[:2]], ["restored", "deleted"])
+        status, backup = self.request("GET", "/api/backup")
+        self.assertTrue(any(item["task_id"] == task_id for item in backup["data"]["task_activities"]))
+
+    def test_weekly_and_monthly_reports_use_detailed_task_context(self) -> None:
+        report_date = "2032-03-09"
+        status, task = self.request("POST", "/api/tasks", {
+            "title": "完成周期报告聚合", "description": "聚合任务详细内容与周期数据",
+            "solution": "按日期范围读取解决过程、计时和每日总结", "status": "done",
+            "completed_at": report_date + "T18:00:00+08:00", "estimated_minutes": 60,
+        })
+        self.assertEqual(status, 201)
+        status, task = self.request("PATCH", f"/api/tasks/{task['id']}/notes", {"content": "验证月报提示词内容完整"})
+        status, task = self.request("POST", f"/api/tasks/{task['id']}/subtasks", {"title": "完成聚合测试"})
+        with mock.patch.object(backend, "now_iso", return_value=report_date + "T17:30:00+08:00"):
+            status, task = self.request("PATCH", f"/api/subtasks/{task['subtasks'][0]['id']}", {"is_completed": True})
+        status, issue = self.request("POST", "/api/daily-issues", {
+            "date": report_date, "content": "周期报告数据源需确认", "severity": "high",
+        })
+        status, issue = self.request("PATCH", f"/api/daily-issues/{issue['id']}", {
+            "status": "resolved", "solution": "补齐所有数据源后完成验证",
+        })
+        status, _ = self.request("POST", "/api/daily-summary", {
+            "date": report_date, "manual_notes": "确认周期报告聚合完成", "confirm": True,
+        })
+        with backend.db() as conn:
+            conn.execute(
+                "INSERT INTO time_entries(id,task_id,started_at,ended_at,duration_seconds) VALUES(?,?,?,?,?)",
+                ("report-time-entry", task["id"], report_date + "T15:00:00+08:00",
+                 report_date + "T16:00:00+08:00", 3600),
+            )
+
+        status, report = self.request("GET", "/api/period-report?type=month&key=2032-03")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(report["stats"]["completed_items"], 2)
+        self.assertEqual(report["stats"]["total_seconds"], 3600)
+        self.assertTrue(any(item["date"] == report_date for item in report["summaries"]))
+
+        ai_result = json.dumps({
+            "outline": ["完成周期报告数据聚合"],
+            "details": "本月完成了任务、解决过程、计时、问题和每日总结的统一聚合。",
+        }, ensure_ascii=False)
+        with mock.patch.object(backend, "deepseek_chat", return_value=ai_result) as chat:
+            status, generated = self.request("POST", "/api/period-report", {
+                "type": "month", "key": "2032-03", "generate_ai": True,
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(generated["ai_outline"], ["完成周期报告数据聚合"])
+        prompt_data = json.loads(chat.call_args.args[0][1]["content"])
+        self.assertIn("按日期范围读取解决过程", prompt_data["completed_tasks"][0]["solution_or_process"])
+        self.assertIn("验证月报提示词", prompt_data["completed_tasks"][0]["notes"])
+        self.assertEqual(prompt_data["time_distribution"][0]["minutes"], 60.0)
+        status, saved = self.request("GET", "/api/period-report?type=month&key=2032-03")
+        self.assertEqual(saved["ai_details"], generated["ai_details"])
+        self.assertEqual(backend.period_bounds("week", "2032-W11")[:2], ("2032-03-08", "2032-03-14"))
 
     def test_tag_history_can_be_selected_and_deleted_without_changing_tasks(self) -> None:
         tag_name = "历史候选标签"
