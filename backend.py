@@ -92,6 +92,15 @@ def init_db() -> None:
                 result TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS knowledge_articles (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '[]',
+                content TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS daily_summaries (
                 summary_date TEXT PRIMARY KEY,
                 manual_notes TEXT NOT NULL DEFAULT '',
@@ -151,6 +160,7 @@ def init_db() -> None:
                 id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
                 is_completed INTEGER NOT NULL DEFAULT 0,
                 position INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
@@ -160,6 +170,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS time_entries (
                 id TEXT PRIMARY KEY,
                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                subtask_id TEXT REFERENCES subtasks(id) ON DELETE SET NULL,
                 started_at TEXT NOT NULL,
                 ended_at TEXT,
                 duration_seconds INTEGER NOT NULL DEFAULT 0
@@ -218,6 +229,7 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id,created_at);
             CREATE INDEX IF NOT EXISTS idx_task_activities_task ON task_activities(task_id,created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_period_reports_updated ON period_reports(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_knowledge_articles_updated ON knowledge_articles(updated_at DESC);
             """
         )
         existing_issue_columns = {row["name"] for row in conn.execute("PRAGMA table_info(daily_issues)")}
@@ -250,6 +262,13 @@ def init_db() -> None:
             conn.execute("ALTER TABLE tasks ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL")
         if "deleted_at" not in existing_task_columns:
             conn.execute("ALTER TABLE tasks ADD COLUMN deleted_at TEXT")
+        existing_subtask_columns = {row["name"] for row in conn.execute("PRAGMA table_info(subtasks)")}
+        if "description" not in existing_subtask_columns:
+            conn.execute("ALTER TABLE subtasks ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+        existing_time_entry_columns = {row["name"] for row in conn.execute("PRAGMA table_info(time_entries)")}
+        if "subtask_id" not in existing_time_entry_columns:
+            conn.execute("ALTER TABLE time_entries ADD COLUMN subtask_id TEXT REFERENCES subtasks(id) ON DELETE SET NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_time_entries_subtask ON time_entries(subtask_id,started_at)")
         existing_project_columns = {row["name"] for row in conn.execute("PRAGMA table_info(projects)")}
         if "deleted_at" not in existing_project_columns:
             conn.execute("ALTER TABLE projects ADD COLUMN deleted_at TEXT")
@@ -327,6 +346,11 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
             f"SELECT task_id,SUM(duration_seconds) AS total FROM time_entries "
             f"WHERE task_id IN ({placeholders}) AND ended_at IS NOT NULL GROUP BY task_id", ids
         ).fetchall()
+        subtask_timer_rows = conn.execute(
+            f"SELECT subtask_id,SUM(duration_seconds) AS total FROM time_entries "
+            f"WHERE task_id IN ({placeholders}) AND subtask_id IS NOT NULL AND ended_at IS NOT NULL "
+            "GROUP BY subtask_id", ids
+        ).fetchall()
         active_rows = conn.execute(
             f"SELECT * FROM time_entries WHERE task_id IN ({placeholders}) AND ended_at IS NULL", ids
         ).fetchall()
@@ -347,6 +371,8 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
         subtasks[row["task_id"]].append(subtask)
     totals = {row["task_id"]: int(row["total"] or 0) for row in timer_rows}
     active = {row["task_id"]: dict(row) for row in active_rows}
+    subtask_totals = {row["subtask_id"]: int(row["total"] or 0) for row in subtask_timer_rows}
+    active_subtasks = {row["subtask_id"]: dict(row) for row in active_rows if row["subtask_id"]}
     notes = {row["task_id"]: row["content"] for row in note_rows}
     attachments: dict[str, list[dict[str, Any]]] = {task_id: [] for task_id in ids}
     projects = {row["id"]: project_dict(row) for row in project_rows}
@@ -354,6 +380,9 @@ def enrich_tasks(rows: list[sqlite3.Row] | list[dict[str, Any]]) -> list[dict[st
         attachments[row["task_id"]].append(dict(row))
     for item in items:
         children = subtasks[item["id"]]
+        for child in children:
+            child["actual_seconds"] = subtask_totals.get(child["id"], 0)
+            child["active_timer"] = active_subtasks.get(child["id"])
         completed = sum(1 for child in children if child["is_completed"])
         item["subtasks"] = children
         item["subtask_progress"] = {"completed": completed, "total": len(children)}
@@ -938,12 +967,13 @@ def insert_generated_tasks(
             if isinstance(subtasks, list):
                 for position, subtask in enumerate(subtasks[:20]):
                     title = str(subtask.get("title", "") if isinstance(subtask, dict) else subtask).strip()[:240]
+                    description = str(subtask.get("description", "") if isinstance(subtask, dict) else "").strip()[:20_000]
                     if not title:
                         continue
                     conn.execute(
-                        "INSERT INTO subtasks(id,task_id,title,is_completed,position,created_at,updated_at,completed_at) "
-                        "VALUES(?,?,?,0,?,?,?,NULL)",
-                        (str(uuid.uuid4()), task_id, title, position, stamp, stamp),
+                        "INSERT INTO subtasks(id,task_id,title,description,is_completed,position,created_at,updated_at,completed_at) "
+                        "VALUES(?,?,?,?,0,?,?,?,NULL)",
+                        (str(uuid.uuid4()), task_id, title, description, position, stamp, stamp),
                     )
         remember_tags(values["tags"])
         existing_titles.add(title_key)
@@ -962,8 +992,8 @@ BACKUP_TABLES: dict[str, tuple[str, ...]] = {
                  "created_at", "updated_at", "deleted_at"),
     "tasks": ("id", "title", "description", "solution", "status", "priority", "due_date", "tags", "estimated_minutes",
               "ai_notes", "project_id", "created_at", "updated_at", "completed_at", "deleted_at"),
-    "subtasks": ("id", "task_id", "title", "is_completed", "position", "created_at", "updated_at", "completed_at"),
-    "time_entries": ("id", "task_id", "started_at", "ended_at", "duration_seconds"),
+    "subtasks": ("id", "task_id", "title", "description", "is_completed", "position", "created_at", "updated_at", "completed_at"),
+    "time_entries": ("id", "task_id", "subtask_id", "started_at", "ended_at", "duration_seconds"),
     "task_notes": ("task_id", "content", "updated_at"),
     "attachments": ("id", "task_id", "kind", "name", "mime_type", "size", "content_base64", "url", "created_at"),
     "task_activities": ("id", "task_id", "action", "content", "metadata", "created_at"),
@@ -978,11 +1008,14 @@ BACKUP_TABLES: dict[str, tuple[str, ...]] = {
     "period_reports": ("period_type", "period_key", "start_date", "end_date", "ai_report", "updated_at"),
     "tag_library": ("name", "created_at", "last_used_at"),
     "ai_runs": ("id", "objective", "result", "created_at"),
+    "knowledge_articles": ("id", "title", "category", "tags", "content", "created_at", "updated_at"),
 }
 
 BACKUP_DEFAULTS: dict[str, dict[str, Any]] = {
     "projects": {"auto_tags": "[]", "auto_assign_enabled": 0, "deleted_at": None},
     "tasks": {"solution": "", "project_id": None, "deleted_at": None},
+    "subtasks": {"description": ""},
+    "time_entries": {"subtask_id": None},
     "daily_summaries": {"confirmed_manual_notes": "", "confirmed_ai_summary": "", "confirmed_at": None},
     "daily_issues": {
         "severity": "medium", "tags": "[]", "follow_up_at": None, "solution": "",
@@ -1012,7 +1045,7 @@ def restore_backup(payload: dict[str, Any]) -> dict[str, Any]:
     limits = {
         "tasks": 10000, "subtasks": 100000, "time_entries": 200000, "daily_issues": 50000,
         "daily_issue_updates": 200000, "daily_issue_attachments": 100000,
-        "daily_issue_task_links": 100000,
+        "daily_issue_task_links": 100000, "knowledge_articles": 20000,
     }
     for table, limit in limits.items():
         if len(data.get(table, [])) > limit:
@@ -1023,7 +1056,8 @@ def restore_backup(payload: dict[str, Any]) -> dict[str, Any]:
             with db() as conn:
                 for table in ("daily_issue_attachments", "daily_issue_updates", "daily_issue_task_links",
                               "daily_issues", "attachments", "task_notes", "time_entries", "subtasks",
-                              "task_activities", "tasks", "daily_summaries", "period_reports", "tag_library", "ai_runs", "projects"):
+                              "task_activities", "tasks", "daily_summaries", "period_reports", "tag_library",
+                              "ai_runs", "knowledge_articles", "projects"):
                     conn.execute(f"DELETE FROM {table}")
                 for table, columns in BACKUP_TABLES.items():
                     rows = data.get(table, [])
@@ -1690,6 +1724,16 @@ def structured_daily_summary(value: Any) -> dict[str, Any]:
     try:
         parsed = json.loads(cleaned)
     except (json.JSONDecodeError, TypeError):
+        # Fast models sometimes wrap an otherwise valid JSON object in a short explanation.
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(cleaned[start:end + 1])
+            except (json.JSONDecodeError, TypeError):
+                parsed = None
+        else:
+            parsed = None
+    if parsed is None:
         # Older releases stored three-section prose. Keep only the factual today section.
         today_text = re.sub(r"^今日成果\s*[：:]\s*", "", raw).strip()
         cut_positions = [position for marker in ("\n做得好的", "\n明日建议", "\n明天")
@@ -1703,8 +1747,35 @@ def structured_daily_summary(value: Any) -> dict[str, Any]:
     outline_source = parsed.get("outline", [])
     outline = []
     if isinstance(outline_source, list):
-        outline = [str(item).strip()[:240] for item in outline_source if str(item).strip()][:8]
-    details = str(parsed.get("details", "")).strip()[:20_000]
+        for item in outline_source:
+            if isinstance(item, dict):
+                item = next((item.get(key) for key in ("title", "point", "summary", "content")
+                             if item.get(key)), "")
+            text = str(item).strip()
+            if text:
+                outline.append(text[:240])
+        outline = outline[:8]
+    detail_source = parsed.get("details", "")
+    if isinstance(detail_source, list):
+        paragraphs = []
+        for item in detail_source:
+            if isinstance(item, dict):
+                heading = str(item.get("heading") or item.get("title") or "").strip()
+                content = str(item.get("content") or item.get("text") or item.get("detail") or "").strip()
+                text = f"【{heading}】\n{content}" if heading and content else heading or content
+            else:
+                text = str(item).strip()
+            if text:
+                paragraphs.append(text)
+        details = "\n\n".join(paragraphs)
+    elif isinstance(detail_source, dict):
+        details = "\n\n".join(
+            f"【{str(key).strip()}】\n{str(content).strip()}"
+            for key, content in detail_source.items() if str(content).strip()
+        )
+    else:
+        details = str(detail_source).strip()
+    details = details[:20_000]
     return {"outline": outline, "details": details}
 
 
@@ -1730,6 +1801,16 @@ def daily_summary_data(summary_date: str) -> dict[str, Any]:
             "SELECT * FROM daily_summaries WHERE summary_date=?", (summary_date,)
         ).fetchone()
     items = enrich_tasks(list(tasks))
+    parent_tasks = {item["id"]: item for item in items}
+    missing_parent_ids = list({row["task_id"] for row in subtasks} - set(parent_tasks))
+    if missing_parent_ids:
+        placeholders = ",".join("?" for _ in missing_parent_ids)
+        with db() as conn:
+            parent_rows = conn.execute(
+                f"SELECT * FROM tasks WHERE deleted_at IS NULL AND id IN ({placeholders})",
+                missing_parent_ids,
+            ).fetchall()
+        parent_tasks.update({item["id"]: item for item in enrich_tasks(list(parent_rows))})
     subtask_items = []
     for row in subtasks:
         item = dict(row)
@@ -1741,6 +1822,19 @@ def daily_summary_data(summary_date: str) -> dict[str, Any]:
         item["project"] = ({"id": item.get("project_id"), "name": item.get("project_name"),
                             "color": item.get("project_color")}
                            if item.get("project_id") and item.get("project_name") else None)
+        parent = parent_tasks.get(item["task_id"])
+        parent_child = next((child for child in parent.get("subtasks", []) if child["id"] == item["id"]), None) if parent else None
+        item["actual_seconds"] = int(parent_child.get("actual_seconds") or 0) if parent_child else 0
+        item["active_timer"] = parent_child.get("active_timer") if parent_child else None
+        item["parent_context"] = ({
+            "description": parent.get("description") or "",
+            "solution_or_process": parent.get("solution") or "",
+            "notes": parent.get("notes") or "",
+            "ai_notes": parent.get("ai_notes") or "",
+            "estimated_minutes": parent.get("estimated_minutes"),
+            "actual_minutes": round(int(parent.get("actual_seconds") or 0) / 60, 1),
+            "attachments": [attachment.get("name") for attachment in parent.get("attachments", [])],
+        } if parent else {})
         subtask_items.append(item)
     estimated = sum(int(item.get("estimated_minutes") or 0) for item in items)
     priorities = {name: sum(1 for item in items if item["priority"] == name)
@@ -1816,7 +1910,22 @@ def save_daily_summary(data: dict[str, Any]) -> dict[str, Any]:
                         if issue["summary_date"] == summary_date and issue["status"] in {"open", "investigating", "waiting"}]
         if not current["tasks"] and not current["subtasks"] and not notes and not today_issues:
             raise APIError(400, "当天还没有已完成任务或子任务、补充记录或问题记录，暂时无法生成总结")
+        completed_task_ids = {task["id"] for task in current["tasks"]}
+        source_task_ids = list(completed_task_ids | {subtask["task_id"] for subtask in current["subtasks"]})
+        activities_by_task: dict[str, list[str]] = {task_id: [] for task_id in source_task_ids}
+        if source_task_ids:
+            placeholders = ",".join("?" for _ in source_task_ids)
+            with db() as conn:
+                activity_rows = conn.execute(
+                    f"SELECT task_id,content FROM task_activities WHERE task_id IN ({placeholders}) "
+                    "AND substr(created_at,1,10)=? ORDER BY created_at",
+                    (*source_task_ids, summary_date),
+                ).fetchall()
+            for activity in activity_rows:
+                if len(activities_by_task[activity["task_id"]]) < 20:
+                    activities_by_task[activity["task_id"]].append(activity["content"])
         task_snapshot = [{
+            "task_id": task["id"],
             "title": task["title"],
             "description": task.get("description") or "",
             "solution_or_process": task.get("solution") or "",
@@ -1828,42 +1937,63 @@ def save_daily_summary(data: dict[str, Any]) -> dict[str, Any]:
             "estimated_minutes": task.get("estimated_minutes"),
             "actual_minutes": round(int(task.get("actual_seconds") or 0) / 60, 1),
             "completed_at": task.get("completed_at"),
-            "subtasks": [{
+            "today_activity": activities_by_task.get(task["id"], []),
+            "subtasks_completed_today": [{
                 "title": child.get("title"),
-                "completed": bool(child.get("is_completed")),
+                "description": child.get("description") or "",
+                "actual_minutes": round(int(child.get("actual_seconds") or 0) / 60, 1),
                 "completed_at": child.get("completed_at"),
-            } for child in task.get("subtasks", [])],
+            } for child in task.get("subtasks", [])
+                if child.get("is_completed") and str(child.get("completed_at") or "")[:10] == summary_date],
             "attachments": [attachment.get("name") for attachment in task.get("attachments", [])],
         } for task in current["tasks"]]
         subtask_snapshot = [{
+            "subtask_id": subtask["id"],
+            "parent_task_id": subtask["task_id"],
             "title": subtask["title"],
+            "description": subtask.get("description") or "",
+            "actual_minutes": round(int(subtask.get("actual_seconds") or 0) / 60, 1),
             "parent_task": subtask["parent_task_title"],
             "parent_priority": subtask["parent_priority"],
             "parent_tags": subtask["parent_tags"],
             "project": subtask["project"]["name"] if subtask.get("project") else None,
             "completed_at": subtask["completed_at"],
-        } for subtask in current["subtasks"]]
+            "parent_description": subtask.get("parent_context", {}).get("description", ""),
+            "parent_solution_or_process": subtask.get("parent_context", {}).get("solution_or_process", ""),
+            "parent_notes": subtask.get("parent_context", {}).get("notes", ""),
+            "parent_ai_notes": subtask.get("parent_context", {}).get("ai_notes", ""),
+            "parent_actual_minutes": subtask.get("parent_context", {}).get("actual_minutes", 0),
+            "parent_attachments": subtask.get("parent_context", {}).get("attachments", []),
+            "today_activity": activities_by_task.get(subtask["task_id"], []),
+        } for subtask in current["subtasks"] if subtask["task_id"] not in completed_task_ids]
+        source_item_count = len(task_snapshot) + len(subtask_snapshot)
         ai_summary = deepseek_chat([
             {
                 "role": "system",
                 "content": (
-                    "你是严谨、务实的今日工作总结助手。只总结指定日期当天已经完成的内容，"
-                    "已完成的主任务和子任务都属于当天成果，子任务需结合所属主任务准确表述。"
-                    "必须综合读取每个任务的详细描述、任务笔记、解决方案或解决过程、AI 备注、"
-                    "子任务、附件名称以及预计和实际用时；其中 solution_or_process 是用户填写的实际解决过程，"
-                    "应优先用于准确描述做法、关键步骤和结果，但不要逐字段机械复述。"
-                    "不要评价表现好坏，不写改进建议，不写明日计划，也不要扩展到其他日期。"
-                    "返回严格 JSON，不要 Markdown，结构必须为："
-                    "{outline:string[],details:string}。outline 用 3-7 条简短要点概括今日完成成果；"
-                    "details 用 3-6 个自然段详细说明今日具体完成了什么、产出了什么、涉及哪些重点，"
-                    "可以客观写入今日遇到但尚未解决的问题，但不要把问题自动转成任务；"
-                    "信息不足时如实简写，不得虚构。详细内容总长度 300-700 字。"
+                    "你是工作记录编辑，不是评价者。只依据输入整理指定日期当天真实发生和完成的内容。"
+                    "completed_tasks 是当天完成的主任务；completed_subtasks 只包含主任务尚未完成、"
+                    "但当天已完成的独立阶段成果，两者已经去重，严禁重复计算或重复表述。"
+                    "先提取事实，再按项目或工作主题合并同类项。优先使用 solution_or_process、"
+                    "parent_solution_or_process 和 today_notes 说明实际采取的步骤、处理方式与结果；"
+                    "description 用于理解任务目标；子任务自己的 description 是该步骤的具体详情，必须结合标题读取；"
+                    "notes、today_activity、子任务和附件只补充有信息量的事实。"
+                    "时间、优先级、标签仅在有助于理解时写入，不要逐字段报数。"
+                    "outline 每条必须是具体的‘动作/对象/结果’，避免‘推进相关工作’‘完成既定任务’等套话；"
+                    "details 按主题分段，每段以【主题名称】开头，紧接具体成果、关键处理过程和可验证结果。"
+                    "不要照抄大纲，不写开场白或结尾套话，不评价做得好坏，不写改进建议和明日计划，"
+                    "不把未解决问题转成任务，也不得补充输入中不存在的结论、数据或因果关系。"
+                    "若有 unresolved_issues，只在最后增加【尚未解决的问题】一段客观列出。"
+                    "返回严格 JSON 且不要 Markdown，格式仅为 {outline:string[],details:string}。"
+                    "大纲通常 2-6 条；详细内容随事实量自适应：1-2 项约 100-250 字，3-5 项约 250-500 字，"
+                    "6 项以上约 400-800 字。信息少就短写，绝不为了凑字数泛化扩写。"
                 ),
             },
             {
                 "role": "user",
                 "content": json.dumps({
                     "date": summary_date,
+                    "source_item_count": source_item_count,
                     "completed_tasks": task_snapshot,
                     "completed_subtasks": subtask_snapshot,
                     "today_notes": notes,
@@ -2095,6 +2225,9 @@ def create_subtask(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
         raise APIError(400, "子任务标题不能为空")
     if len(title) > 300:
         raise APIError(400, "子任务标题不能超过 300 个字符")
+    description = str(data.get("description", "")).strip()
+    if len(description) > 20_000:
+        raise APIError(400, "子任务详情不能超过 20000 个字符")
     stamp, subtask_id = now_iso(), str(uuid.uuid4())
     with db() as conn:
         if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone():
@@ -2103,11 +2236,44 @@ def create_subtask(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
             "SELECT COALESCE(MAX(position),-1)+1 FROM subtasks WHERE task_id=?", (task_id,)
         ).fetchone()[0]
         conn.execute(
-            "INSERT INTO subtasks(id,task_id,title,is_completed,position,created_at,updated_at,completed_at) "
-            "VALUES(?,?,?,0,?,?,?,NULL)",
-            (subtask_id, task_id, title, position, stamp, stamp),
+            "INSERT INTO subtasks(id,task_id,title,description,is_completed,position,created_at,updated_at,completed_at) "
+            "VALUES(?,?,?,?,0,?,?,?,NULL)",
+            (subtask_id, task_id, title, description, position, stamp, stamp),
         )
         add_task_activity(task_id, "subtask_added", f"添加了子任务“{title}”", {"subtask_id": subtask_id}, conn, stamp)
+    return enriched_task_by_id(task_id)
+
+
+def reorder_subtasks(task_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    ordered_ids = data.get("ids")
+    if not isinstance(ordered_ids, list) or not all(isinstance(item, str) for item in ordered_ids):
+        raise APIError(400, "ids 必须是子任务 ID 数组")
+    ordered_ids = [item.strip() for item in ordered_ids]
+    if any(not item for item in ordered_ids) or len(set(ordered_ids)) != len(ordered_ids):
+        raise APIError(400, "子任务顺序中包含空值或重复 ID")
+
+    stamp = now_iso()
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND deleted_at IS NULL", (task_id,)).fetchone():
+            raise APIError(404, "任务不存在")
+        current_ids = [row["id"] for row in conn.execute(
+            "SELECT id FROM subtasks WHERE task_id=? ORDER BY position,created_at,id", (task_id,)
+        ).fetchall()]
+        if len(ordered_ids) != len(current_ids) or set(ordered_ids) != set(current_ids):
+            raise APIError(400, "必须提交该任务的全部子任务，且不能包含其他任务的子任务")
+        if ordered_ids != current_ids:
+            conn.executemany(
+                "UPDATE subtasks SET position=?,updated_at=? WHERE id=? AND task_id=?",
+                [(position, stamp, subtask_id, task_id) for position, subtask_id in enumerate(ordered_ids)],
+            )
+            add_task_activity(
+                task_id,
+                "subtask_reordered",
+                "调整了子任务顺序",
+                {"subtask_ids": ordered_ids},
+                conn,
+                stamp,
+            )
     return enriched_task_by_id(task_id)
 
 
@@ -2118,6 +2284,11 @@ def update_subtask(subtask_id: str, data: dict[str, Any]) -> dict[str, Any]:
         if not title:
             raise APIError(400, "子任务标题不能为空")
         allowed["title"] = title[:300]
+    if "description" in data:
+        description = str(data["description"]).strip()
+        if len(description) > 20_000:
+            raise APIError(400, "子任务详情不能超过 20000 个字符")
+        allowed["description"] = description
     requested_completed = bool(data["is_completed"]) if "is_completed" in data else None
     if "position" in data:
         try:
@@ -2128,7 +2299,7 @@ def update_subtask(subtask_id: str, data: dict[str, Any]) -> dict[str, Any]:
         raise APIError(400, "没有可更新字段")
     with db() as conn:
         row = conn.execute(
-            "SELECT task_id,title,is_completed,completed_at FROM subtasks WHERE id=?", (subtask_id,)
+            "SELECT task_id,title,description,is_completed,completed_at FROM subtasks WHERE id=?", (subtask_id,)
         ).fetchone()
         if not row:
             raise APIError(404, "子任务不存在")
@@ -2142,13 +2313,38 @@ def update_subtask(subtask_id: str, data: dict[str, Any]) -> dict[str, Any]:
         assignments = ",".join(f"{key}=?" for key in allowed)
         conn.execute(f"UPDATE subtasks SET {assignments} WHERE id=?", (*allowed.values(), subtask_id))
         task_id = row["task_id"]
+        timer_switch_message = ""
+        if requested_completed and not bool(row["is_completed"]):
+            active_entry = conn.execute(
+                "SELECT id,started_at FROM time_entries WHERE subtask_id=? AND ended_at IS NULL",
+                (subtask_id,),
+            ).fetchone()
+            if active_entry:
+                duration = max(1, int((datetime.fromisoformat(stamp) -
+                                       datetime.fromisoformat(active_entry["started_at"])).total_seconds()))
+                conn.execute(
+                    "UPDATE time_entries SET ended_at=?,duration_seconds=? WHERE id=?",
+                    (stamp, duration, active_entry["id"]),
+                )
+                next_subtask = _first_incomplete_subtask(conn, task_id)
+                conn.execute(
+                    "INSERT INTO time_entries(id,task_id,subtask_id,started_at,ended_at,duration_seconds) "
+                    "VALUES(?,?,?,?,NULL,0)",
+                    (str(uuid.uuid4()), task_id, next_subtask["id"] if next_subtask else None, stamp),
+                )
+                timer_switch_message = (f"计时已切换到子任务“{next_subtask['title']}”"
+                                        if next_subtask else "剩余子任务已完成，继续计入主任务")
         messages = []
         action = "subtask_updated"
         if "title" in allowed and allowed["title"] != row["title"]:
             messages.append(f"子任务“{row['title']}”改名为“{allowed['title']}”")
+        if "description" in allowed and allowed["description"] != row["description"]:
+            messages.append(f"更新了子任务“{allowed.get('title', row['title'])}”的详情")
         if requested_completed is not None and int(requested_completed) != int(row["is_completed"]):
             action = "subtask_completed" if requested_completed else "subtask_reopened"
             messages.append(f"{'完成' if requested_completed else '重新打开'}了子任务“{allowed.get('title', row['title'])}”")
+        if timer_switch_message:
+            messages.append(timer_switch_message)
         if messages:
             add_task_activity(task_id, action, "；".join(messages), {"subtask_id": subtask_id}, conn, stamp)
     return enriched_task_by_id(task_id)
@@ -2168,7 +2364,9 @@ def delete_subtask(subtask_id: str) -> dict[str, Any]:
 def active_timers_data() -> list[dict[str, Any]]:
     with db() as conn:
         rows = conn.execute(
-            "SELECT e.*,t.title AS task_title FROM time_entries e JOIN tasks t ON t.id=e.task_id "
+            "SELECT e.*,t.title AS task_title,s.title AS subtask_title "
+            "FROM time_entries e JOIN tasks t ON t.id=e.task_id "
+            "LEFT JOIN subtasks s ON s.id=e.subtask_id "
             "WHERE t.deleted_at IS NULL AND e.ended_at IS NULL ORDER BY e.started_at"
         ).fetchall()
     result = []
@@ -2206,6 +2404,14 @@ def _save_paused_timer_task_ids(conn: sqlite3.Connection, task_ids: list[str]) -
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (value,),
     )
+
+
+def _first_incomplete_subtask(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT id,title FROM subtasks WHERE task_id=? AND is_completed=0 "
+        "ORDER BY position,created_at,id LIMIT 1",
+        (task_id,),
+    ).fetchone()
 
 
 def timer_state_data() -> dict[str, Any]:
@@ -2271,17 +2477,21 @@ def resume_all_timers() -> dict[str, Any]:
                     "SELECT 1 FROM time_entries WHERE task_id=? AND ended_at IS NULL", (task_id,)
                 ).fetchone()
                 if not active:
+                    subtask = _first_incomplete_subtask(conn, task_id)
                     conn.execute(
-                        "INSERT INTO time_entries(id,task_id,started_at,ended_at,duration_seconds) "
-                        "VALUES(?,?,?,NULL,0)",
-                        (str(uuid.uuid4()), task_id, stamp),
+                        "INSERT INTO time_entries(id,task_id,subtask_id,started_at,ended_at,duration_seconds) "
+                        "VALUES(?,?,?,?,NULL,0)",
+                        (str(uuid.uuid4()), task_id, subtask["id"] if subtask else None, stamp),
                     )
                     resumed += 1
                 conn.execute(
                     "UPDATE tasks SET status='current',completed_at=NULL,updated_at=? WHERE id=?",
                     (stamp, task_id),
                 )
-                add_task_activity(task_id, "timer_started", "通过总体继续恢复计时", conn=conn, created_at=stamp)
+                message = (f"通过总体继续恢复计时，当前计入子任务“{subtask['title']}”"
+                           if not active and subtask else "通过总体继续恢复计时")
+                add_task_activity(task_id, "timer_started", message,
+                                  {"subtask_id": subtask["id"] if not active and subtask else None}, conn, stamp)
             _save_paused_timer_task_ids(conn, [])
     return {**timer_state_data(), "resumed_count": resumed}
 
@@ -2304,19 +2514,25 @@ def start_task_timer(task_id: str) -> dict[str, Any]:
                 )
                 conn.commit()
                 return {"timer": dict(running), "task": enriched_task_by_id(task_id)}
+            subtask = _first_incomplete_subtask(conn, task_id)
             conn.execute(
-                "INSERT INTO time_entries(id,task_id,started_at,ended_at,duration_seconds) VALUES(?,?,?,NULL,0)",
-                (str(uuid.uuid4()), task_id, stamp),
+                "INSERT INTO time_entries(id,task_id,subtask_id,started_at,ended_at,duration_seconds) "
+                "VALUES(?,?,?,?,NULL,0)",
+                (str(uuid.uuid4()), task_id, subtask["id"] if subtask else None, stamp),
             )
             conn.execute(
                 "UPDATE tasks SET status='current',completed_at=NULL,updated_at=? WHERE id=?",
                 (stamp, task_id),
             )
-            add_task_activity(task_id, "timer_started", "开始计时，任务进入当前进行", conn=conn, created_at=stamp)
+            message = (f"开始计时，当前计入子任务“{subtask['title']}”"
+                       if subtask else "开始计时，任务进入当前进行")
+            add_task_activity(task_id, "timer_started", message,
+                              {"subtask_id": subtask["id"] if subtask else None}, conn, stamp)
             paused_ids = _paused_timer_task_ids(conn)
             if task_id in paused_ids:
                 _save_paused_timer_task_ids(conn, [value for value in paused_ids if value != task_id])
-    return {"timer": active_timer_data(), "task": enriched_task_by_id(task_id)}
+    task = enriched_task_by_id(task_id)
+    return {"timer": task["active_timer"], "task": task}
 
 
 def stop_task_timer(task_id: str) -> dict[str, Any]:
@@ -2338,8 +2554,92 @@ def stop_task_timer(task_id: str) -> dict[str, Any]:
                 "UPDATE tasks SET status='doing',completed_at=NULL,updated_at=? WHERE id=?",
                 (stamp, task_id),
             )
-            add_task_activity(task_id, "timer_stopped", f"停止计时，本次记录 {duration // 60} 分 {duration % 60} 秒", {"duration_seconds": duration}, conn, stamp)
+            metadata = {"duration_seconds": duration, "subtask_id": running["subtask_id"]}
+            add_task_activity(task_id, "timer_stopped", f"停止计时，本次记录 {duration // 60} 分 {duration % 60} 秒", metadata, conn, stamp)
     return {"timer": None, "task": enriched_task_by_id(task_id)}
+
+
+def knowledge_article_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    item = dict(row)
+    try:
+        tags = json.loads(item.get("tags") or "[]")
+    except (json.JSONDecodeError, TypeError):
+        tags = []
+    item["tags"] = tags if isinstance(tags, list) else []
+    return item
+
+
+def normalize_knowledge_tags(value: Any) -> str:
+    if isinstance(value, str):
+        values = re.split(r"[,，]", value)
+    elif isinstance(value, list):
+        values = value
+    else:
+        values = []
+    tags: list[str] = []
+    seen: set[str] = set()
+    for raw in values[:30]:
+        tag = str(raw).strip().lstrip("#")[:40]
+        key = tag.casefold()
+        if tag and key not in seen:
+            seen.add(key)
+            tags.append(tag)
+    return json.dumps(tags, ensure_ascii=False)
+
+
+def knowledge_articles_data() -> list[dict[str, Any]]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM knowledge_articles ORDER BY updated_at DESC,title"
+        ).fetchall()
+    return [knowledge_article_dict(row) for row in rows]
+
+
+def save_knowledge_article(payload: dict[str, Any], article_id: str | None = None) -> dict[str, Any]:
+    current = None
+    if article_id:
+        with db() as conn:
+            current = conn.execute("SELECT * FROM knowledge_articles WHERE id=?", (article_id,)).fetchone()
+        if not current:
+            raise APIError(404, "处理方式记录不存在")
+    title = str(payload.get("title", current["title"] if current else "")).strip()
+    if not title:
+        raise APIError(400, "标题不能为空")
+    if len(title) > 200:
+        raise APIError(400, "标题不能超过 200 个字符")
+    category = str(payload.get("category", current["category"] if current else "")).strip()
+    if len(category) > 80:
+        raise APIError(400, "分类不能超过 80 个字符")
+    content = str(payload.get("content", current["content"] if current else ""))
+    if len(content) > 300_000:
+        raise APIError(400, "内容不能超过 300000 个字符")
+    raw_tags = payload.get("tags")
+    tags = normalize_knowledge_tags(raw_tags) if raw_tags is not None else (current["tags"] if current else "[]")
+    stamp = now_iso()
+    with db() as conn:
+        if current:
+            conn.execute(
+                "UPDATE knowledge_articles SET title=?,category=?,tags=?,content=?,updated_at=? WHERE id=?",
+                (title, category, tags, content, stamp, article_id),
+            )
+        else:
+            article_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO knowledge_articles(id,title,category,tags,content,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (article_id, title, category, tags, content, stamp, stamp),
+            )
+        row = conn.execute("SELECT * FROM knowledge_articles WHERE id=?", (article_id,)).fetchone()
+    return knowledge_article_dict(row)
+
+
+def delete_knowledge_article(article_id: str) -> dict[str, Any]:
+    with db() as conn:
+        current = conn.execute("SELECT title FROM knowledge_articles WHERE id=?", (article_id,)).fetchone()
+        if not current:
+            raise APIError(404, "处理方式记录不存在")
+        conn.execute("DELETE FROM knowledge_articles WHERE id=?", (article_id,))
+    return {"ok": True, "title": current["title"]}
 
 
 def project_list_data() -> list[dict[str, Any]]:
@@ -2891,6 +3191,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": True, "time": now_iso(), "database": str(DB_PATH)})
             if path == "/api/agents" and method == "GET":
                 return self.send_json(200, [{k: v for k, v in a.items() if k != "prompt"} for a in AGENTS])
+            if path == "/api/knowledge" and method == "GET":
+                return self.send_json(200, knowledge_articles_data())
+            if path == "/api/knowledge" and method == "POST":
+                return self.send_json(201, save_knowledge_article(self.body()))
+            if len(parts) == 3 and parts[:2] == ["api", "knowledge"]:
+                if method == "PATCH":
+                    return self.send_json(200, save_knowledge_article(self.body(), parts[2]))
+                if method == "DELETE":
+                    return self.send_json(200, delete_knowledge_article(parts[2]))
             if path == "/api/projects" and method == "GET":
                 return self.send_json(200, project_list_data())
             if path == "/api/projects" and method == "POST":
@@ -2960,6 +3269,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200, enriched_task_by_id(parts[2])["subtasks"])
                 if method == "POST":
                     return self.send_json(201, create_subtask(parts[2], self.body()))
+            if (len(parts) == 5 and parts[:2] == ["api", "tasks"] and
+                    parts[3:] == ["subtasks", "reorder"] and method == "POST"):
+                return self.send_json(200, reorder_subtasks(parts[2], self.body()))
             if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "notes" and method == "PATCH":
                 return self.send_json(200, save_task_notes(parts[2], self.body()))
             if len(parts) == 4 and parts[:2] == ["api", "tasks"] and parts[3] == "activities" and method == "GET":

@@ -25,6 +25,7 @@
           <li><button class="nav-item" data-view="periodReport"><span>▧</span>周期报告</button></li>
           <li><button class="nav-item" data-view="calendar"><span>▦</span>任务日历</button></li>
           <li><button class="nav-item" data-view="projects"><span>◆</span>项目中心<span class="count" id="projectNavCount">0</span></button></li>
+          <li><button class="nav-item" data-view="knowledge"><span>▣</span>处理方式库<span class="count" id="knowledgeNavCount">0</span></button></li>
           <li><button class="nav-item" data-view="dashboard"><span>▥</span>数据仪表盘</button></li>
           <li><button class="nav-item" data-view="recycle"><span>♲</span>回收站<span class="count" id="recycleCount">0</span></button></li>
         </ul>
@@ -261,6 +262,65 @@
       </div>
     </section>
 
+    <section class="page" id="knowledgeView" hidden>
+      <div class="page-header">
+        <div><h1 class="page-title">处理方式库</h1><p class="page-subtitle">保存可复用的接口说明、工作流配置、排查步骤和技术方案，支持完整 Markdown 格式。</p></div>
+        <button class="btn btn-primary" id="newKnowledgeArticle" type="button">＋ 新建处理方式</button>
+      </div>
+      <div class="knowledge-layout">
+        <aside class="agent-panel knowledge-library-panel">
+          <div class="knowledge-library-tools">
+            <label class="knowledge-search"><span>⌕</span><input class="input" id="knowledgeSearch" type="search" placeholder="搜索标题、正文、分类或标签…"></label>
+            <details class="knowledge-tag-filter" id="knowledgeTagFilter">
+              <summary><span>标签筛选</span><strong id="knowledgeTagFilterLabel">全部标签</strong></summary>
+              <div class="knowledge-tag-filter-panel">
+                <div class="knowledge-tag-filter-heading"><span>包含任一所选标签</span><button id="clearKnowledgeTags" type="button">清除</button></div>
+                <div class="knowledge-tag-options" id="knowledgeTagOptions"></div>
+              </div>
+            </details>
+          </div>
+          <div class="knowledge-list-heading"><strong>已保存内容</strong><span id="knowledgeCountLabel">0 条</span></div>
+          <div class="knowledge-list" id="knowledgeList"></div>
+          <div class="summary-empty knowledge-list-empty" id="knowledgeListEmpty">还没有保存的处理方式。</div>
+        </aside>
+        <section class="agent-panel knowledge-workbench">
+          <div class="knowledge-welcome" id="knowledgeWelcome">
+            <span>▣</span><h2>沉淀可复用的处理方式</h2><p>新建记录后，可以粘贴包含标题、表格、代码块和流程图示的 Markdown 内容。</p>
+            <button class="btn btn-primary" id="knowledgeWelcomeCreate" type="button">新建第一条记录</button>
+          </div>
+          <section class="knowledge-reader" id="knowledgeReader" hidden>
+            <header class="knowledge-reader-header">
+              <div><p class="knowledge-editor-kicker" id="knowledgeReaderCategory">处理方式</p><h2 id="knowledgeReaderTitle"></h2></div>
+              <div class="knowledge-reader-actions"><button class="btn" id="copyKnowledgeReader" type="button">复制 Markdown</button><button class="btn btn-primary" id="editKnowledgeArticle" type="button">编辑</button></div>
+            </header>
+            <div class="knowledge-reader-meta"><div class="knowledge-reader-tags" id="knowledgeReaderTags"></div><time id="knowledgeReaderUpdated"></time></div>
+            <div class="knowledge-reader-body">
+              <article class="markdown-document knowledge-reader-document" id="knowledgeReaderContent"></article>
+              <aside class="knowledge-outline" id="knowledgeOutline"><strong>文档大纲</strong><nav id="knowledgeOutlineList"></nav></aside>
+            </div>
+          </section>
+          <form id="knowledgeForm" hidden>
+            <header class="knowledge-editor-header">
+              <div><p class="knowledge-editor-kicker" id="knowledgeEditorMode">新建记录</p><h2 id="knowledgeEditorHeading">未命名处理方式</h2></div>
+              <span class="save-status" id="knowledgeSaveStatus"></span>
+            </header>
+            <div class="knowledge-meta-fields">
+              <label class="field knowledge-title-field"><span class="field-label">标题 *</span><input class="input" id="knowledgeTitle" maxlength="200" required placeholder="例如：MD5 文件内容获取接口使用方式"></label>
+              <label class="field"><span class="field-label">分类</span><input class="input" id="knowledgeCategory" maxlength="80" placeholder="例如：工作流接口"></label>
+              <label class="field"><span class="field-label">标签</span><input class="input" id="knowledgeTags" maxlength="500" placeholder="多个标签用逗号分隔"></label>
+            </div>
+            <div class="knowledge-editor-grid">
+              <section class="knowledge-pane knowledge-write-pane"><header><strong>Markdown 编辑</strong><small id="knowledgeCharacterCount">0 字符</small></header><textarea id="knowledgeContent" spellcheck="false" maxlength="300000" placeholder="# 处理方式标题&#10;&#10;在这里粘贴或编写详细说明…"></textarea></section>
+            </div>
+            <footer class="knowledge-editor-footer">
+              <div><button class="btn btn-danger" id="deleteKnowledgeArticle" type="button">删除</button></div>
+              <div><button class="btn" id="cancelKnowledgeEdit" type="button">取消</button><button class="btn btn-primary" id="saveKnowledgeArticle" type="submit">保存并查看</button></div>
+            </footer>
+          </form>
+        </section>
+      </div>
+    </section>
+
     <section class="page" id="periodReportView" hidden>
       <div class="page-header">
         <div><h1 class="page-title">周报与月报</h1><p class="page-subtitle">汇总任务详情、解决过程、计时、问题记录和已确认每日总结，沉淀阶段工作成果。</p></div>
@@ -379,6 +439,22 @@
         </div>
       </div>
       <footer class="modal-footer"><button class="btn" type="button" data-close>取消</button><button class="btn btn-primary" type="submit">保存任务</button></footer>
+    </form>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="subtaskEditModal" hidden>
+  <section class="modal subtask-edit-modal" role="dialog" aria-modal="true" aria-labelledby="subtaskEditHeading">
+    <header class="modal-header">
+      <div><h2 class="modal-title" id="subtaskEditHeading">编辑子任务</h2><p class="modal-subtitle" id="subtaskEditParent"></p></div>
+      <button class="icon-btn icon-btn-sm modal-close" type="button" data-close-subtask-edit aria-label="关闭">×</button>
+    </header>
+    <form id="subtaskEditForm">
+      <div class="modal-body form-grid">
+        <label class="field field-full"><span class="field-label">子任务标题 *</span><input class="input" id="subtaskEditTitle" maxlength="300" required></label>
+        <label class="field field-full"><span class="field-label">详情</span><textarea class="textarea subtask-edit-description" id="subtaskEditDescription" rows="8" maxlength="20000" placeholder="记录具体要求、执行步骤、验收结果或补充背景…"></textarea><span class="field-hint">详情会显示在子任务下方，并纳入 AI 每日总结</span></label>
+      </div>
+      <footer class="modal-footer"><button class="btn" type="button" data-close-subtask-edit>取消</button><button class="btn btn-primary" id="saveSubtaskEdit" type="submit">保存修改</button></footer>
     </form>
   </section>
 </div>

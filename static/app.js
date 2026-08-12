@@ -7,7 +7,7 @@ const state = {
   editingId: null, view: "tasks", expandedTasks: new Set(), collapsedTasks: new Set(), activeTimer: null,
   timerState: { timers: [], paused_task_ids: [], paused_tasks: [], can_resume: false }, modalSelectedTags: new Set(),
   taskLayout: localStorage.getItem("taskLayout") === "board" ? "board" : "list",
-  batchMode: false, selectedIds: new Set(), resourceTaskId: null,
+  batchMode: false, selectedIds: new Set(), resourceTaskId: null, editingSubtaskId: null, editingSubtaskTaskId: null,
   dailySummary: null, issues: [], issueStatus: "active", issueSeverity: "", issueTag: "", issueProject: "", issueQuery: "",
   issueBatchMode: false, issueSelectedIds: new Set(), issueDetailId: null, issueReminderNotified: new Set(),
   calendarCursor: new Date(new Date().getFullYear(), new Date().getMonth(), 1), calendarSelected: localDay(),
@@ -19,6 +19,8 @@ const state = {
   quickSelectedTags: new Set(),
   taskActivities: [], periodReportType: "week", periodReport: null,
   createdTaskFocusTimer: null, createdTaskHighlightTimer: null,
+  knowledgeArticles: [], knowledgeSelectedId: null, knowledgeQuery: "", knowledgeTags: new Set(), knowledgeDirty: false,
+  knowledgeMode: "welcome",
 };
 
 async function api(path, options = {}) {
@@ -98,6 +100,441 @@ async function loadProjects(refreshRelated = false) {
     renderProjects();
     if (refreshRelated) await Promise.all([loadTasks(), loadIssues()]);
   } catch (error) { toast(error.message, "error"); }
+}
+
+async function loadKnowledgeArticles(selectedId = state.knowledgeSelectedId) {
+  try {
+    state.knowledgeArticles = await api("/api/knowledge");
+    $("#knowledgeNavCount").textContent = state.knowledgeArticles.length;
+    renderKnowledgeTagFilter();
+    renderKnowledgeList();
+    if (state.knowledgeMode !== "editor") {
+      const article = state.knowledgeArticles.find(item => item.id === selectedId) || state.knowledgeArticles[0];
+      if (article) openKnowledgeArticle(article, true);
+      else showKnowledgeWelcome();
+    }
+  } catch (error) { toast(error.message, "error"); }
+}
+
+function renderKnowledgeTagFilter() {
+  const tags = [...new Set(state.knowledgeArticles.flatMap(article => article.tags || []))]
+    .sort((a, b) => a.localeCompare(b, "zh-CN"));
+  const available = new Set(tags);
+  state.knowledgeTags = new Set([...state.knowledgeTags].filter(tag => available.has(tag)));
+  $("#knowledgeTagFilterLabel").textContent = state.knowledgeTags.size
+    ? `已选 ${state.knowledgeTags.size} 个`
+    : "全部标签";
+  const options = $("#knowledgeTagOptions");
+  options.replaceChildren();
+  for (const tag of tags) {
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = tag;
+    checkbox.checked = state.knowledgeTags.has(tag);
+    const text = document.createElement("span");
+    text.textContent = tag;
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) state.knowledgeTags.add(tag);
+      else state.knowledgeTags.delete(tag);
+      $("#knowledgeTagFilterLabel").textContent = state.knowledgeTags.size
+        ? `已选 ${state.knowledgeTags.size} 个`
+        : "全部标签";
+      renderKnowledgeList();
+    });
+    label.append(checkbox, text);
+    options.append(label);
+  }
+  if (!tags.length) {
+    const empty = document.createElement("p");
+    empty.textContent = "暂无可选标签";
+    options.append(empty);
+  }
+}
+
+function filteredKnowledgeArticles() {
+  const query = state.knowledgeQuery.trim().toLocaleLowerCase();
+  return state.knowledgeArticles.filter(article => {
+    const articleTags = new Set(article.tags || []);
+    if (state.knowledgeTags.size && ![...state.knowledgeTags].some(tag => articleTags.has(tag))) return false;
+    if (!query) return true;
+    return [article.title, article.category, article.content, ...(article.tags || [])]
+      .some(value => String(value || "").toLocaleLowerCase().includes(query));
+  });
+}
+
+function renderKnowledgeList() {
+  const list = $("#knowledgeList");
+  if (!list) return;
+  const articles = filteredKnowledgeArticles();
+  list.replaceChildren();
+  $("#knowledgeCountLabel").textContent = `显示 ${articles.length} / ${state.knowledgeArticles.length} 条`;
+  for (const article of articles) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `knowledge-list-item${article.id === state.knowledgeSelectedId ? " is-active" : ""}`;
+    const heading = document.createElement("span");
+    heading.className = "knowledge-list-item-heading";
+    const title = document.createElement("strong");
+    title.textContent = article.title;
+    const category = document.createElement("small");
+    category.textContent = article.category || "未分类";
+    heading.append(title, category);
+    const excerpt = document.createElement("span");
+    excerpt.className = "knowledge-list-excerpt";
+    excerpt.textContent = String(article.content || "").replace(/[`#>*_|\[\]]/g, " ").replace(/\s+/g, " ").trim() || "暂无正文";
+    const footer = document.createElement("span");
+    footer.className = "knowledge-list-item-footer";
+    const tags = document.createElement("span");
+    tags.textContent = (article.tags || []).slice(0, 3).map(tag => `#${tag}`).join(" ") || "无标签";
+    const time = document.createElement("time");
+    time.dateTime = article.updated_at;
+    time.textContent = formatDate(article.updated_at);
+    footer.append(tags, time);
+    button.append(heading, excerpt, footer);
+    button.addEventListener("click", () => openKnowledgeArticle(article));
+    list.append(button);
+  }
+  $("#knowledgeListEmpty").hidden = articles.length !== 0;
+}
+
+function canLeaveKnowledgeEditor() {
+  return !state.knowledgeDirty || confirm("当前处理方式有尚未保存的修改，确定放弃吗？");
+}
+
+function showKnowledgeWelcome() {
+  state.knowledgeMode = "welcome";
+  state.knowledgeSelectedId = null;
+  state.knowledgeDirty = false;
+  $("#knowledgeWelcome").hidden = false;
+  $("#knowledgeReader").hidden = true;
+  $("#knowledgeForm").hidden = true;
+  renderKnowledgeList();
+}
+
+function openKnowledgeArticle(article, force = false) {
+  if (!force && article.id === state.knowledgeSelectedId && state.knowledgeMode === "reader") return;
+  if (!force && state.knowledgeMode === "editor" && !canLeaveKnowledgeEditor()) return;
+  state.knowledgeSelectedId = article.id;
+  state.knowledgeDirty = false;
+  state.knowledgeMode = "reader";
+  $("#knowledgeWelcome").hidden = true;
+  $("#knowledgeReader").hidden = false;
+  $("#knowledgeForm").hidden = true;
+  $("#knowledgeReaderCategory").textContent = article.category || "未分类";
+  $("#knowledgeReaderTitle").textContent = article.title;
+  $("#knowledgeReaderUpdated").textContent = `更新于 ${formatDate(article.updated_at)}`;
+  $("#knowledgeReaderUpdated").dateTime = article.updated_at;
+  const tags = $("#knowledgeReaderTags");
+  tags.replaceChildren();
+  for (const tag of article.tags || []) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = `# ${tag}`;
+    button.addEventListener("click", () => {
+      state.knowledgeTags.add(tag);
+      renderKnowledgeTagFilter();
+      renderKnowledgeList();
+    });
+    tags.append(button);
+  }
+  if (!tags.childElementCount) {
+    const empty = document.createElement("span");
+    empty.textContent = "无标签";
+    tags.append(empty);
+  }
+  renderMarkdownDocument(article.content || "", $("#knowledgeReaderContent"));
+  renderKnowledgeOutline();
+  renderKnowledgeList();
+}
+
+function editKnowledgeArticle() {
+  const article = state.knowledgeArticles.find(item => item.id === state.knowledgeSelectedId);
+  if (!article) return toast("这条处理方式可能已被删除", "error");
+  state.knowledgeMode = "editor";
+  state.knowledgeDirty = false;
+  $("#knowledgeWelcome").hidden = true;
+  $("#knowledgeReader").hidden = true;
+  $("#knowledgeForm").hidden = false;
+  $("#knowledgeEditorMode").textContent = "编辑处理方式";
+  $("#knowledgeEditorHeading").textContent = article.title;
+  $("#knowledgeTitle").value = article.title;
+  $("#knowledgeCategory").value = article.category || "";
+  $("#knowledgeTags").value = (article.tags || []).join(", ");
+  $("#knowledgeContent").value = article.content || "";
+  $("#deleteKnowledgeArticle").hidden = false;
+  $("#knowledgeSaveStatus").textContent = `更新于 ${formatDate(article.updated_at)}`;
+  updateKnowledgePreview();
+  setTimeout(() => $("#knowledgeContent").focus(), 0);
+}
+
+function newKnowledgeArticle() {
+  if (!canLeaveKnowledgeEditor()) return;
+  state.knowledgeSelectedId = null;
+  state.knowledgeDirty = false;
+  state.knowledgeMode = "editor";
+  $("#knowledgeWelcome").hidden = true;
+  $("#knowledgeReader").hidden = true;
+  $("#knowledgeForm").hidden = false;
+  $("#knowledgeForm").reset();
+  $("#knowledgeEditorMode").textContent = "新建记录";
+  $("#knowledgeEditorHeading").textContent = "未命名处理方式";
+  $("#deleteKnowledgeArticle").hidden = true;
+  $("#knowledgeSaveStatus").textContent = "尚未保存";
+  updateKnowledgePreview();
+  renderKnowledgeList();
+  setTimeout(() => $("#knowledgeTitle").focus(), 0);
+}
+
+function updateKnowledgePreview(markDirty = false) {
+  if (markDirty) {
+    state.knowledgeDirty = true;
+    $("#knowledgeSaveStatus").textContent = "有未保存修改";
+  }
+  const title = $("#knowledgeTitle").value.trim();
+  $("#knowledgeEditorHeading").textContent = title || "未命名处理方式";
+  const content = $("#knowledgeContent").value;
+  $("#knowledgeCharacterCount").textContent = `${content.length.toLocaleString()} 字符`;
+}
+
+function cancelKnowledgeEdit() {
+  if (!canLeaveKnowledgeEditor()) return;
+  state.knowledgeDirty = false;
+  const article = state.knowledgeArticles.find(item => item.id === state.knowledgeSelectedId);
+  if (article) openKnowledgeArticle(article, true);
+  else showKnowledgeWelcome();
+}
+
+function renderKnowledgeOutline() {
+  const headings = $$("h1, h2, h3, h4, h5, h6", $("#knowledgeReaderContent"));
+  const outline = $("#knowledgeOutline");
+  const list = $("#knowledgeOutlineList");
+  list.replaceChildren();
+  outline.hidden = headings.length < 2;
+  headings.forEach((heading, index) => {
+    heading.id = `knowledge-heading-${index + 1}`;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = heading.textContent;
+    button.dataset.level = heading.tagName.slice(1);
+    button.addEventListener("click", () => heading.scrollIntoView({ behavior: "smooth", block: "start" }));
+    list.append(button);
+  });
+}
+
+async function saveKnowledgeArticle(event) {
+  event.preventDefault();
+  const title = $("#knowledgeTitle").value.trim();
+  if (!title) return;
+  const payload = {
+    title,
+    category: $("#knowledgeCategory").value.trim(),
+    tags: $("#knowledgeTags").value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean),
+    content: $("#knowledgeContent").value,
+  };
+  const button = $("#saveKnowledgeArticle");
+  button.disabled = true;
+  button.innerHTML = '<span class="spinner"></span>保存中';
+  try {
+    const article = await api(state.knowledgeSelectedId
+      ? `/api/knowledge/${encodeURIComponent(state.knowledgeSelectedId)}` : "/api/knowledge", {
+      method: state.knowledgeSelectedId ? "PATCH" : "POST",
+      body: JSON.stringify(payload),
+    });
+    state.knowledgeDirty = false;
+    state.knowledgeMode = "reader";
+    await loadKnowledgeArticles(article.id);
+    toast("处理方式已保存");
+  } catch (error) { toast(error.message, "error"); }
+  finally { button.disabled = false; button.textContent = "保存并查看"; }
+}
+
+async function deleteKnowledgeArticle() {
+  const article = state.knowledgeArticles.find(item => item.id === state.knowledgeSelectedId);
+  if (!article || !confirm(`删除处理方式“${article.title}”吗？`)) return;
+  try {
+    await api(`/api/knowledge/${encodeURIComponent(article.id)}`, { method: "DELETE" });
+    state.knowledgeSelectedId = null;
+    state.knowledgeDirty = false;
+    state.knowledgeMode = "welcome";
+    $("#knowledgeForm").hidden = true;
+    $("#knowledgeReader").hidden = true;
+    await loadKnowledgeArticles(null);
+    toast("处理方式已删除");
+  } catch (error) { toast(error.message, "error"); }
+}
+
+async function copyKnowledgeArticle() {
+  const article = state.knowledgeArticles.find(item => item.id === state.knowledgeSelectedId);
+  const content = state.knowledgeMode === "editor" ? $("#knowledgeContent").value : article?.content || "";
+  try {
+    await navigator.clipboard.writeText(content);
+    toast("Markdown 已复制到剪贴板");
+  } catch {
+    const helper = document.createElement("textarea");
+    helper.value = content;
+    helper.style.position = "fixed";
+    helper.style.opacity = "0";
+    document.body.append(helper);
+    helper.select();
+    document.execCommand("copy");
+    helper.remove();
+    toast("Markdown 已复制到剪贴板");
+  }
+}
+
+function appendMarkdownInline(element, value) {
+  const text = String(value || "");
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
+  let cursor = 0;
+  for (const match of text.matchAll(pattern)) {
+    if (match.index > cursor) element.append(document.createTextNode(text.slice(cursor, match.index)));
+    const token = match[0];
+    if (token.startsWith("`")) {
+      const code = document.createElement("code");
+      code.textContent = token.slice(1, -1);
+      element.append(code);
+    } else if (token.startsWith("**")) {
+      const strong = document.createElement("strong");
+      strong.textContent = token.slice(2, -2);
+      element.append(strong);
+    } else {
+      const parsed = token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+      const link = document.createElement("a");
+      link.textContent = parsed[1];
+      link.href = parsed[2];
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      element.append(link);
+    }
+    cursor = match.index + token.length;
+  }
+  if (cursor < text.length) element.append(document.createTextNode(text.slice(cursor)));
+}
+
+function markdownTableCells(line) {
+  let value = line.trim();
+  if (value.startsWith("|")) value = value.slice(1);
+  if (value.endsWith("|")) value = value.slice(0, -1);
+  return value.split("|").map(cell => cell.trim());
+}
+
+function isMarkdownTableSeparator(line) {
+  const cells = markdownTableCells(line);
+  return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell));
+}
+
+function isMarkdownBlockStart(lines, index) {
+  const line = lines[index] || "";
+  return /^\s*```/.test(line) || /^\s{0,3}#{1,6}\s+/.test(line) || /^\s*(---+|\*\*\*+)\s*$/.test(line)
+    || /^\s*>/.test(line) || /^\s*([-+*]|\d+\.)\s+/.test(line)
+    || (line.includes("|") && index + 1 < lines.length && isMarkdownTableSeparator(lines[index + 1]));
+}
+
+function renderMarkdownDocument(source, root) {
+  root.replaceChildren();
+  const lines = String(source || "").replace(/\r\n?/g, "\n").split("\n");
+  if (!String(source || "").trim()) {
+    const empty = document.createElement("p");
+    empty.className = "markdown-empty";
+    empty.textContent = "Markdown 预览会显示在这里。";
+    root.append(empty);
+    return;
+  }
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) { index += 1; continue; }
+    const fence = line.match(/^\s*```([^`]*)$/);
+    if (fence) {
+      const codeLines = [];
+      index += 1;
+      while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) codeLines.push(lines[index++]);
+      if (index < lines.length) index += 1;
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = codeLines.join("\n");
+      if (fence[1].trim()) code.dataset.language = fence[1].trim();
+      pre.append(code);
+      root.append(pre);
+      continue;
+    }
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
+    if (heading) {
+      const element = document.createElement(`h${heading[1].length}`);
+      appendMarkdownInline(element, heading[2].replace(/\s+#+\s*$/, ""));
+      root.append(element);
+      index += 1;
+      continue;
+    }
+    if (/^\s*(---+|\*\*\*+)\s*$/.test(line)) {
+      root.append(document.createElement("hr"));
+      index += 1;
+      continue;
+    }
+    if (line.includes("|") && index + 1 < lines.length && isMarkdownTableSeparator(lines[index + 1])) {
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const cell of markdownTableCells(line)) {
+        const th = document.createElement("th");
+        appendMarkdownInline(th, cell);
+        headRow.append(th);
+      }
+      thead.append(headRow);
+      table.append(thead);
+      index += 2;
+      const tbody = document.createElement("tbody");
+      while (index < lines.length && lines[index].includes("|") && lines[index].trim()) {
+        const row = document.createElement("tr");
+        for (const cell of markdownTableCells(lines[index])) {
+          const td = document.createElement("td");
+          appendMarkdownInline(td, cell);
+          row.append(td);
+        }
+        tbody.append(row);
+        index += 1;
+      }
+      table.append(tbody);
+      const wrapper = document.createElement("div");
+      wrapper.className = "markdown-table-wrap";
+      wrapper.append(table);
+      root.append(wrapper);
+      continue;
+    }
+    const listMatch = line.match(/^\s*([-+*]|\d+\.)\s+(.+)$/);
+    if (listMatch) {
+      const ordered = /\d+\./.test(listMatch[1]);
+      const list = document.createElement(ordered ? "ol" : "ul");
+      while (index < lines.length) {
+        const match = lines[index].match(/^\s*([-+*]|\d+\.)\s+(.+)$/);
+        if (!match || /\d+\./.test(match[1]) !== ordered) break;
+        const item = document.createElement("li");
+        appendMarkdownInline(item, match[2]);
+        list.append(item);
+        index += 1;
+      }
+      root.append(list);
+      continue;
+    }
+    if (/^\s*>/.test(line)) {
+      const quote = document.createElement("blockquote");
+      const quoteLines = [];
+      while (index < lines.length && /^\s*>/.test(lines[index])) quoteLines.push(lines[index++].replace(/^\s*>\s?/, ""));
+      appendMarkdownInline(quote, quoteLines.join("\n"));
+      root.append(quote);
+      continue;
+    }
+    const paragraphLines = [line.trim()];
+    index += 1;
+    while (index < lines.length && lines[index].trim() && !isMarkdownBlockStart(lines, index)) {
+      paragraphLines.push(lines[index].trim());
+      index += 1;
+    }
+    const paragraph = document.createElement("p");
+    appendMarkdownInline(paragraph, paragraphLines.join("\n"));
+    root.append(paragraph);
+  }
 }
 
 async function loadRecycleBin() {
@@ -1075,6 +1512,19 @@ function taskElapsedSeconds(task) {
   return seconds;
 }
 
+function subtaskElapsedSeconds(subtask) {
+  let seconds = Number(subtask.actual_seconds || 0);
+  if (subtask.active_timer?.started_at) {
+    seconds += Math.max(0, Math.floor((Date.now() - new Date(subtask.active_timer.started_at).getTime()) / 1000));
+  }
+  return seconds;
+}
+
+function activeSubtaskForTask(task) {
+  const subtaskId = task.active_timer?.subtask_id;
+  return subtaskId ? (task.subtasks || []).find(subtask => subtask.id === subtaskId) || null : null;
+}
+
 function ensureTimerTicker() {
   if (ensureTimerTicker.timer) return;
   ensureTimerTicker.timer = setInterval(() => {
@@ -1082,6 +1532,11 @@ function ensureTimerTicker() {
     for (const task of activeTasks) {
       const label = document.querySelector(`[data-timer-task="${task.id}"]`);
       if (label) label.textContent = `◷ ${formatDuration(taskElapsedSeconds(task))}`;
+      const subtask = activeSubtaskForTask(task);
+      if (subtask) {
+        const subtaskLabel = document.querySelector(`[data-subtask-timer="${subtask.id}"]`);
+        if (subtaskLabel) subtaskLabel.textContent = `◷ ${formatDuration(subtaskElapsedSeconds(subtask))} · 计时中`;
+      }
     }
     if (activeTasks.length === 1 && !$("#activeTimerBar").hidden) {
       $("#activeTimerClock").textContent = formatDuration(taskElapsedSeconds(activeTasks[0]));
@@ -1100,9 +1555,14 @@ function renderActiveTimerBar() {
     const task = activeTasks[0];
     const isSingle = activeTasks.length === 1;
     bar.dataset.taskId = isSingle ? task.id : "";
-    $("#activeTimerTitle").textContent = isSingle ? task.title : `${activeTasks.length} 个任务计时中`;
+    const subtask = activeSubtaskForTask(task);
+    $("#activeTimerTitle").textContent = isSingle
+      ? subtask ? `${task.title} · ${subtask.title}` : task.title
+      : `${activeTasks.length} 个任务计时中`;
     $("#activeTimerClock").textContent = isSingle ? formatDuration(taskElapsedSeconds(task)) : "查看";
-    bar.title = isSingle ? `停止“${task.title}”的计时` : "查看所有当前进行的任务";
+    bar.title = isSingle
+      ? `停止“${task.title}”${subtask ? `下的子任务“${subtask.title}”` : ""}计时`
+      : "查看所有当前进行的任务";
   }
   const groupButton = $("#timerGroupButton");
   const shouldPause = activeTasks.length > 0;
@@ -1136,7 +1596,12 @@ async function toggleTaskTimer(task, quiet = false) {
     state.activeTimer = result.timer;
     renderTasks();
     ensureTimerTicker();
-    if (!quiet) toast(action === "start" ? `已开始为“${task.title}”计时` : `计时已保存：${formatDuration(result.task.actual_seconds)}`);
+    if (!quiet) {
+      const timedSubtask = activeSubtaskForTask(result.task);
+      toast(action === "start"
+        ? timedSubtask ? `已开始计时，时间计入子任务“${timedSubtask.title}”` : `已开始为“${task.title}”计时`
+        : `计时已保存：${formatDuration(result.task.actual_seconds)}`);
+    }
     return result.task;
   } catch (error) { toast(error.message, "error"); return null; }
 }
@@ -1176,6 +1641,8 @@ function toggleSubtasks(taskId) {
   }
 }
 
+let activeSubtaskDragId = "";
+
 function subtaskPanel(task) {
   const panel = document.createElement("section");
   panel.className = "subtask-panel";
@@ -1196,24 +1663,88 @@ function subtaskPanel(task) {
 
   const list = document.createElement("ul");
   list.className = "subtask-list";
-  for (const subtask of task.subtasks || []) {
+  const subtasks = task.subtasks || [];
+  for (const [index, subtask] of subtasks.entries()) {
     const item = document.createElement("li");
-    item.className = `subtask-item${subtask.is_completed ? " is-completed" : ""}`;
+    item.className = `subtask-item${subtask.is_completed ? " is-completed" : ""}${subtask.active_timer ? " is-timing" : ""}`;
+    item.dataset.subtaskId = subtask.id;
+    const dragHandle = document.createElement("span");
+    dragHandle.className = "subtask-drag-handle";
+    dragHandle.textContent = "⠿";
+    dragHandle.title = "拖动调整顺序";
+    dragHandle.setAttribute("aria-hidden", "true");
+    dragHandle.draggable = true;
+    dragHandle.addEventListener("dragstart", event => {
+      event.stopPropagation();
+      activeSubtaskDragId = subtask.id;
+      item.classList.add("is-dragging");
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/subtask-id", subtask.id);
+      event.dataTransfer.setData("text/plain", subtask.id);
+    });
+    dragHandle.addEventListener("dragend", event => {
+      event.stopPropagation();
+      activeSubtaskDragId = "";
+      clearSubtaskDropState(list);
+    });
+    item.addEventListener("dragover", event => {
+      const draggedId = activeSubtaskDragId;
+      if (!draggedId || draggedId === subtask.id) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearSubtaskDropMarkers(list);
+      const rect = item.getBoundingClientRect();
+      item.classList.add(event.clientY < rect.top + rect.height / 2 ? "is-drop-before" : "is-drop-after");
+    });
+    item.addEventListener("drop", event => {
+      const draggedId = event.dataTransfer.getData("text/subtask-id") || activeSubtaskDragId;
+      if (!draggedId || draggedId === subtask.id) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = item.getBoundingClientRect();
+      const insertAfter = event.clientY >= rect.top + rect.height / 2;
+      const orderedIds = subtasks.map(item => item.id).filter(id => id !== draggedId);
+      let targetIndex = orderedIds.indexOf(subtask.id);
+      if (insertAfter) targetIndex += 1;
+      orderedIds.splice(targetIndex, 0, draggedId);
+      clearSubtaskDropState(list);
+      reorderSubtasks(task, orderedIds);
+    });
     const check = document.createElement("input");
     check.type = "checkbox";
     check.className = "subtask-check";
     check.checked = subtask.is_completed;
     check.setAttribute("aria-label", `完成子任务：${subtask.title}`);
     check.addEventListener("change", () => updateSubtaskItem(subtask.id, { is_completed: check.checked }));
+    const content = document.createElement("span");
+    content.className = "subtask-content";
     const title = document.createElement("span");
     title.className = "subtask-title";
     title.textContent = subtask.title;
-    const edit = actionButton("编辑子任务", "✎", async () => {
-      const next = prompt("修改子任务", subtask.title)?.trim();
-      if (next && next !== subtask.title) await updateSubtaskItem(subtask.id, { title: next });
-    });
+    content.append(title);
+    if (subtask.description) {
+      const description = document.createElement("span");
+      description.className = "subtask-description";
+      description.textContent = subtask.description;
+      content.append(description);
+    }
+    if (subtask.actual_seconds || subtask.active_timer) {
+      const timer = document.createElement("span");
+      timer.className = "subtask-timer";
+      timer.dataset.subtaskTimer = subtask.id;
+      timer.textContent = `◷ ${formatDuration(subtaskElapsedSeconds(subtask))}${subtask.active_timer ? " · 计时中" : ""}`;
+      content.append(timer);
+    }
+    const edit = actionButton("编辑子任务", "✎", () => openSubtaskModal(task, subtask));
     const remove = actionButton("删除子任务", "×", () => deleteSubtaskItem(subtask));
-    item.append(check, title, edit, remove);
+    const actions = document.createElement("span");
+    actions.className = "subtask-actions";
+    const moveUp = actionButton("上移子任务", "↑", () => moveSubtask(task, subtask.id, -1));
+    const moveDown = actionButton("下移子任务", "↓", () => moveSubtask(task, subtask.id, 1));
+    moveUp.disabled = index === 0;
+    moveDown.disabled = index === subtasks.length - 1;
+    actions.append(moveUp, moveDown, edit, remove);
+    item.append(dragHandle, check, content, actions);
     list.append(item);
   }
   panel.append(list);
@@ -1247,6 +1778,82 @@ function subtaskPanel(task) {
   });
   panel.append(form);
   return panel;
+}
+
+function clearSubtaskDropMarkers(list) {
+  list.querySelectorAll(".is-drop-before,.is-drop-after").forEach(item => {
+    item.classList.remove("is-drop-before", "is-drop-after");
+  });
+}
+
+function clearSubtaskDropState(list) {
+  clearSubtaskDropMarkers(list);
+  list.querySelectorAll(".is-dragging").forEach(item => item.classList.remove("is-dragging"));
+}
+
+function moveSubtask(task, subtaskId, offset) {
+  const orderedIds = (task.subtasks || []).map(item => item.id);
+  const from = orderedIds.indexOf(subtaskId);
+  const to = from + offset;
+  if (from < 0 || to < 0 || to >= orderedIds.length) return;
+  [orderedIds[from], orderedIds[to]] = [orderedIds[to], orderedIds[from]];
+  reorderSubtasks(task, orderedIds);
+}
+
+async function reorderSubtasks(task, orderedIds) {
+  try {
+    const updated = await api(`/api/tasks/${encodeURIComponent(task.id)}/subtasks/reorder`, {
+      method: "POST", body: JSON.stringify({ ids: orderedIds }),
+    });
+    replaceTask(updated);
+    renderTasks();
+    toast("子任务顺序已更新");
+  } catch (error) { toast(error.message, "error"); await loadTasks(); }
+}
+
+function openSubtaskModal(task, subtask) {
+  state.editingSubtaskId = subtask.id;
+  state.editingSubtaskTaskId = task.id;
+  $("#subtaskEditParent").textContent = `所属任务：${task.title}`;
+  $("#subtaskEditTitle").value = subtask.title || "";
+  $("#subtaskEditDescription").value = subtask.description || "";
+  $("#subtaskEditModal").hidden = false;
+  document.body.style.overflow = "hidden";
+  setTimeout(() => $("#subtaskEditTitle").focus(), 0);
+}
+
+function closeSubtaskModal() {
+  $("#subtaskEditModal").hidden = true;
+  document.body.style.overflow = "";
+  state.editingSubtaskId = null;
+  state.editingSubtaskTaskId = null;
+  $("#subtaskEditForm").reset();
+}
+
+async function saveSubtaskEdit(event) {
+  event.preventDefault();
+  const subtaskId = state.editingSubtaskId;
+  if (!subtaskId) return;
+  const title = $("#subtaskEditTitle").value.trim();
+  const description = $("#subtaskEditDescription").value.trim();
+  if (!title) return;
+  const button = $("#saveSubtaskEdit");
+  button.disabled = true;
+  button.innerHTML = '<span class="spinner"></span>保存中';
+  try {
+    const task = await api(`/api/subtasks/${encodeURIComponent(subtaskId)}`, {
+      method: "PATCH", body: JSON.stringify({ title, description }),
+    });
+    replaceTask(task);
+    renderTasks();
+    closeSubtaskModal();
+    toast("子任务标题和详情已保存");
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    button.disabled = false;
+    button.textContent = "保存修改";
+  }
 }
 
 async function updateSubtaskItem(subtaskId, payload) {
@@ -1477,6 +2084,7 @@ function commandDefinitions() {
     { icon: "●", title: "前往完成记录", subtitle: "查看今天以前完成的任务", keywords: "已完成 历史 记录 completed history", run: () => showView("history") },
     { icon: "◇", title: "前往问题记录", subtitle: "查看尚未解决的问题", keywords: "问题 issues", run: () => showView("issues") },
     { icon: "◆", title: "前往项目中心", subtitle: "管理项目分组", keywords: "项目 projects", run: () => showView("projects") },
+    { icon: "▣", title: "前往处理方式库", subtitle: "保存和查找可复用的技术方案", keywords: "处理方式 知识库 文档 markdown knowledge", run: () => showView("knowledge") },
     { icon: "▥", title: "前往数据仪表盘", subtitle: "查看趋势、时间和项目进度", keywords: "数据 仪表盘 dashboard 统计", run: () => showView("dashboard") },
     { icon: "♲", title: "前往回收站", subtitle: "恢复或彻底删除内容", keywords: "回收站 删除 恢复 recycle", run: () => showView("recycle") },
     { icon: "▤", title: "前往每日总结", subtitle: "生成或确认今日总结", keywords: "总结 summary", run: () => showView("summary") },
@@ -1553,7 +2161,7 @@ async function restoreBackupFile(file) {
   try {
     const result = await api("/api/backup/restore", { method: "POST", body: JSON.stringify(backup) });
     state.selectedIds.clear();
-    await Promise.all([loadTasks(), loadTagHistory(), loadIssues()]);
+    await Promise.all([loadTasks(), loadTagHistory(), loadIssues(), loadProjects(), loadKnowledgeArticles(), loadRecycleBin()]);
     const count = result.counts?.tasks || 0;
     toast(`备份恢复完成，共 ${count} 个任务`);
   } catch (error) { toast(error.message, "error"); }
@@ -1879,6 +2487,7 @@ function renderTaskActivities() {
   const icons = {
     created: "＋", updated: "✎", status_changed: "◐", priority_changed: "!", notes_updated: "▤",
     attachment_added: "📎", attachment_deleted: "×", subtask_added: "☑", subtask_updated: "☑",
+    subtask_reordered: "↕",
     subtask_completed: "✓", subtask_reopened: "↺", subtask_deleted: "×", timer_started: "▶",
     timer_stopped: "■", project_auto_assigned: "◆", deleted: "♲", restored: "↺",
   };
@@ -1971,8 +2580,9 @@ function closeTagManager() {
 }
 
 function showView(view) {
+  if (state.view === "knowledge" && view !== "knowledge" && !canLeaveKnowledgeEditor()) return false;
   state.view = view;
-  for (const name of ["tasks", "history", "issues", "summary", "periodReport", "calendar", "projects", "dashboard", "recycle", "agents", "settings"]) $(`#${name}View`).hidden = name !== view;
+  for (const name of ["tasks", "history", "issues", "summary", "periodReport", "calendar", "projects", "knowledge", "dashboard", "recycle", "agents", "settings"]) $(`#${name}View`).hidden = name !== view;
   $("#searchBox").hidden = view !== "tasks";
   $("#newTaskTop").hidden = view !== "tasks";
   $$(".nav-item[data-view]").forEach(item => item.classList.toggle("is-active", item.dataset.view === view));
@@ -1980,6 +2590,7 @@ function showView(view) {
   if (view === "agents") loadAgents();
   if (view === "issues") loadIssues();
   if (view === "projects") renderProjects();
+  if (view === "knowledge") loadKnowledgeArticles();
   if (view === "history") renderCompletionHistory();
   if (view === "summary") loadDailySummary();
   if (view === "periodReport") loadPeriodReport();
@@ -1987,6 +2598,7 @@ function showView(view) {
   if (view === "dashboard") loadDashboard();
   if (view === "recycle") loadRecycleBin();
   $("#appShell").classList.remove("is-sidebar-open");
+  return true;
 }
 
 async function loadAgents() {
@@ -2323,8 +2935,23 @@ function renderDailySummary(summary) {
     const detailsTitle = document.createElement("h3");
     detailsTitle.textContent = "详细内容";
     const detailsText = document.createElement("div");
-    detailsText.className = "summary-ai-text";
-    detailsText.textContent = details;
+    const detailSections = parseSummaryDetailSections(details);
+    if (detailSections.length) {
+      detailsText.className = "summary-detail-list";
+      for (const section of detailSections) {
+        const block = document.createElement("article");
+        block.className = "summary-detail-block";
+        const heading = document.createElement("h4");
+        heading.textContent = section.heading;
+        const content = document.createElement("p");
+        content.textContent = section.content;
+        block.append(heading, content);
+        detailsText.append(block);
+      }
+    } else {
+      detailsText.className = "summary-ai-text";
+      detailsText.textContent = details;
+    }
     detailsSection.append(detailsTitle, detailsText);
     ai.append(outlineSection, detailsSection);
   } else {
@@ -2339,6 +2966,19 @@ function renderDailySummary(summary) {
       : "已显示在日历；再次确认会覆盖当天记录"
     : "确认后会作为正式记录显示在日历中";
   updateSummaryGenerateAvailability();
+}
+
+function parseSummaryDetailSections(details) {
+  const text = String(details || "").trim();
+  if (!text.includes("【")) return [];
+  const sections = [];
+  const pattern = /【([^】]+)】\s*([\s\S]*?)(?=\n*【[^】]+】|$)/g;
+  for (const match of text.matchAll(pattern)) {
+    const heading = match[1].trim();
+    const content = match[2].trim();
+    if (heading && content) sections.push({ heading, content });
+  }
+  return sections;
 }
 
 function updateSummaryGenerateAvailability() {
@@ -3129,6 +3769,11 @@ function bindEvents() {
   });
   $$("[data-close]").forEach(button => button.addEventListener("click", closeTaskModal));
   $("#taskModal").addEventListener("click", event => { if (event.target === $("#taskModal")) closeTaskModal(); });
+  $("#subtaskEditForm").addEventListener("submit", saveSubtaskEdit);
+  $$('[data-close-subtask-edit]').forEach(button => button.addEventListener("click", closeSubtaskModal));
+  $("#subtaskEditModal").addEventListener("click", event => {
+    if (event.target === $("#subtaskEditModal")) closeSubtaskModal();
+  });
   $$('[data-close-resources]').forEach(button => button.addEventListener("click", closeResourceModal));
   $("#resourceModal").addEventListener("click", event => { if (event.target === $("#resourceModal")) closeResourceModal(); });
   $$('[data-close-image-preview]').forEach(button => button.addEventListener("click", closeImagePreview));
@@ -3169,9 +3814,29 @@ function bindEvents() {
   $("#historySearch").addEventListener("input", event => { state.historyQuery = event.target.value; renderCompletionHistory(); });
   $("#historyTagFilter").addEventListener("change", event => { state.historyTag = event.target.value; renderCompletionHistory(); });
   $("#historyProjectFilter").addEventListener("change", event => { state.historyProject = event.target.value; renderCompletionHistory(); });
+  $("#newKnowledgeArticle").addEventListener("click", newKnowledgeArticle);
+  $("#knowledgeWelcomeCreate").addEventListener("click", newKnowledgeArticle);
+  $("#knowledgeForm").addEventListener("submit", saveKnowledgeArticle);
+  $("#knowledgeSearch").addEventListener("input", event => {
+    state.knowledgeQuery = event.target.value;
+    renderKnowledgeList();
+  });
+  $("#clearKnowledgeTags").addEventListener("click", () => {
+    state.knowledgeTags.clear();
+    renderKnowledgeTagFilter();
+    renderKnowledgeList();
+  });
+  for (const input of [$("#knowledgeTitle"), $("#knowledgeCategory"), $("#knowledgeTags"), $("#knowledgeContent")]) {
+    input.addEventListener("input", () => updateKnowledgePreview(true));
+  }
+  $("#copyKnowledgeReader").addEventListener("click", copyKnowledgeArticle);
+  $("#editKnowledgeArticle").addEventListener("click", editKnowledgeArticle);
+  $("#cancelKnowledgeEdit").addEventListener("click", cancelKnowledgeEdit);
+  $("#deleteKnowledgeArticle").addEventListener("click", deleteKnowledgeArticle);
   $$(".nav-item[data-view]").forEach(button => button.addEventListener("click", () => showView(button.dataset.view)));
   $$(".nav-item[data-filter]").forEach(button => button.addEventListener("click", () => {
-    showView("tasks"); state.status = button.dataset.filter;
+    if (!showView("tasks")) return;
+    state.status = button.dataset.filter;
     $$(".filter-chip").forEach(x => x.classList.toggle("is-active", x.dataset.status === state.status)); renderTasks();
   }));
   $("#menuButton").addEventListener("click", () => $("#appShell").classList.add("is-sidebar-open"));
@@ -3273,6 +3938,7 @@ function bindEvents() {
     if (event.key === "Escape" && !$("#imagePreviewModal").hidden) { closeImagePreview(); return; }
     if (event.key === "Escape" && !$("#commandPaletteModal").hidden) { closeCommandPalette(); return; }
     if (event.key === "Escape" && !$("#projectTaskModal").hidden) { closeProjectTaskPicker(); return; }
+    if (event.key === "Escape" && !$("#subtaskEditModal").hidden) { closeSubtaskModal(); return; }
     if (event.key === "Escape" && !$("#taskModal").hidden) closeTaskModal();
     if (event.key === "Escape" && !$("#tagManagerModal").hidden) closeTagManager();
     if (event.key === "Escape" && !$("#resourceModal").hidden) closeResourceModal();
@@ -3287,6 +3953,11 @@ function bindEvents() {
     localStorage.setItem("theme", dark ? "dark" : "light");
     $("#themeText").textContent = dark ? "浅色模式" : "深色模式";
   });
+  window.addEventListener("beforeunload", event => {
+    if (!state.knowledgeDirty) return;
+    event.preventDefault();
+    event.returnValue = "";
+  });
 }
 
 async function init() {
@@ -3299,9 +3970,9 @@ async function init() {
   $("#periodWeek").value = isoWeekKey();
   $("#periodMonth").value = localDay().slice(0, 7);
   bindEvents();
-  await Promise.all([loadTasks(), loadAgents(), loadTagHistory(), loadIssues(), loadProjects(), loadRecycleBin()]);
+  await Promise.all([loadTasks(), loadAgents(), loadTagHistory(), loadIssues(), loadProjects(), loadKnowledgeArticles(), loadRecycleBin()]);
   const requestedView = new URLSearchParams(location.search).get("view");
-  if (["tasks", "history", "issues", "summary", "periodReport", "calendar", "projects", "dashboard", "recycle", "agents", "settings"].includes(requestedView)) {
+  if (["tasks", "history", "issues", "summary", "periodReport", "calendar", "projects", "knowledge", "dashboard", "recycle", "agents", "settings"].includes(requestedView)) {
     showView(requestedView);
   }
 }

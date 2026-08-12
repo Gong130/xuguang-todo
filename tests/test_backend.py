@@ -416,15 +416,27 @@ class BackendAPITests(unittest.TestCase):
         summary_date = "2030-05-21"
         status, task = self.request("POST", "/api/tasks", {
             "title": "准备发布版本",
+            "description": "完成新版上线前的验证工作",
+            "solution": "执行核心流程回归，并核对发布清单中的关键项",
             "priority": "high",
             "tags": ["发布"],
         })
         self.assertEqual(status, 201)
+        status, task = self.request("PATCH", f"/api/tasks/{task['id']}/notes", {
+            "content": "回归覆盖登录、保存和导出流程",
+        })
+        self.assertEqual(status, 200)
         status, task = self.request("POST", f"/api/tasks/{task['id']}/subtasks", {
             "title": "完成发布前回归",
         })
         self.assertEqual(status, 201)
         subtask_id = task["subtasks"][0]["id"]
+        status, task = self.request("PATCH", f"/api/subtasks/{subtask_id}", {
+            "title": "完成发布前回归",
+            "description": "逐项验证登录、保存、导出以及异常提示",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(task["subtasks"][0]["description"], "逐项验证登录、保存、导出以及异常提示")
 
         completed_at = summary_date + "T16:20:00+08:00"
         with mock.patch.object(backend, "now_iso", return_value=completed_at):
@@ -439,6 +451,7 @@ class BackendAPITests(unittest.TestCase):
         self.assertEqual(summary["tasks"], [])
         self.assertEqual(len(summary["subtasks"]), 1)
         self.assertEqual(summary["subtasks"][0]["title"], "完成发布前回归")
+        self.assertIn("异常提示", summary["subtasks"][0]["description"])
         self.assertEqual(summary["subtasks"][0]["parent_task_title"], "准备发布版本")
         self.assertEqual(summary["subtasks"][0]["parent_tags"], ["发布"])
         self.assertEqual(summary["stats"]["completed_task_count"], 0)
@@ -460,6 +473,12 @@ class BackendAPITests(unittest.TestCase):
         prompt_data = json.loads(chat.call_args.args[0][1]["content"])
         self.assertEqual(prompt_data["completed_tasks"], [])
         self.assertEqual(prompt_data["completed_subtasks"][0]["parent_task"], "准备发布版本")
+        self.assertIn("登录、保存、导出", prompt_data["completed_subtasks"][0]["description"])
+        self.assertIn("核心流程回归", prompt_data["completed_subtasks"][0]["parent_solution_or_process"])
+        self.assertIn("登录、保存和导出", prompt_data["completed_subtasks"][0]["parent_notes"])
+        status, backup = self.request("GET", "/api/backup")
+        stored_subtask = next(item for item in backup["data"]["subtasks"] if item["id"] == subtask_id)
+        self.assertIn("异常提示", stored_subtask["description"])
 
         # Re-applying the completed state must not move the original completion into another day.
         with mock.patch.object(backend, "now_iso", return_value="2030-05-22T09:00:00+08:00"):
@@ -935,6 +954,111 @@ class BackendAPITests(unittest.TestCase):
         unchanged = next(item for item in tasks if item["id"] == task["id"])
         self.assertIn(tag_name, unchanged["tags"])
 
+    def test_knowledge_articles_support_markdown_search_data_and_backup(self) -> None:
+        markdown = "# MD5 文件内容获取\n\n| 入参 | 类型 |\n| --- | --- |\n| fileinfo | 数组 |\n\n```text\n主代码 → MD5内容获取\n```"
+        status, article = self.request("POST", "/api/knowledge", {
+            "title": "MD5 文件内容获取接口使用方式",
+            "category": "工作流接口",
+            "tags": ["MD5", "文件解析", "接口"],
+            "content": markdown,
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(article["category"], "工作流接口")
+        self.assertEqual(article["tags"], ["MD5", "文件解析", "接口"])
+        self.assertIn("```text", article["content"])
+
+        status, articles = self.request("GET", "/api/knowledge")
+        self.assertEqual(status, 200)
+        self.assertTrue(any(item["id"] == article["id"] for item in articles))
+        status, updated = self.request("PATCH", f"/api/knowledge/{article['id']}", {
+            "content": markdown + "\n\n测试环境与生产环境按 test 参数切换。",
+        })
+        self.assertEqual(status, 200)
+        self.assertIn("test 参数", updated["content"])
+
+        status, backup = self.request("GET", "/api/backup")
+        stored = next(item for item in backup["data"]["knowledge_articles"] if item["id"] == article["id"])
+        self.assertIn("MD5 文件内容获取", stored["title"])
+        status, result = self.request("DELETE", f"/api/knowledge/{article['id']}")
+        self.assertEqual((status, result["ok"]), (200, True))
+
+    def test_subtask_order_can_be_changed_and_persists(self) -> None:
+        status, task = self.request("POST", "/api/tasks", {"title": "安排上线步骤"})
+        self.assertEqual(status, 201)
+        task_id = task["id"]
+        for title in ("准备发布包", "执行数据库迁移", "检查线上状态"):
+            status, task = self.request("POST", f"/api/tasks/{task_id}/subtasks", {"title": title})
+            self.assertEqual(status, 201)
+
+        original_ids = [item["id"] for item in task["subtasks"]]
+        reordered_ids = [original_ids[2], original_ids[0], original_ids[1]]
+        status, task = self.request("POST", f"/api/tasks/{task_id}/subtasks/reorder", {
+            "ids": reordered_ids,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in task["subtasks"]], reordered_ids)
+        self.assertEqual([item["position"] for item in task["subtasks"]], [0, 1, 2])
+
+        status, persisted = self.request("GET", f"/api/tasks/{task_id}/subtasks")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in persisted], reordered_ids)
+
+        status, error = self.request("POST", f"/api/tasks/{task_id}/subtasks/reorder", {
+            "ids": reordered_ids[:-1],
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("全部子任务", error["error"])
+        status, persisted = self.request("GET", f"/api/tasks/{task_id}/subtasks")
+        self.assertEqual([item["id"] for item in persisted], reordered_ids)
+
+        status, activities = self.request("GET", f"/api/tasks/{task_id}/activities")
+        self.assertEqual(status, 200)
+        self.assertIn("subtask_reordered", {item["action"] for item in activities})
+
+    def test_timer_is_attributed_to_first_ordered_incomplete_subtask(self) -> None:
+        status, task = self.request("POST", "/api/tasks", {"title": "执行发布流程"})
+        self.assertEqual(status, 201)
+        task_id = task["id"]
+        for title in ("准备环境", "执行发布", "验证结果"):
+            status, task = self.request("POST", f"/api/tasks/{task_id}/subtasks", {"title": title})
+            self.assertEqual(status, 201)
+        by_title = {item["title"]: item["id"] for item in task["subtasks"]}
+        status, task = self.request("PATCH", f"/api/subtasks/{by_title['准备环境']}", {"is_completed": True})
+        self.assertEqual(status, 200)
+        ordered_ids = [by_title["验证结果"], by_title["准备环境"], by_title["执行发布"]]
+        status, task = self.request("POST", f"/api/tasks/{task_id}/subtasks/reorder", {"ids": ordered_ids})
+        self.assertEqual(status, 200)
+
+        with mock.patch.object(backend, "now_iso", return_value="2033-06-01T09:00:00+08:00"):
+            status, started = self.request("POST", f"/api/tasks/{task_id}/timer/start")
+        self.assertEqual(status, 200)
+        self.assertEqual(started["task"]["active_timer"]["subtask_id"], by_title["验证结果"])
+        active_subtask = next(item for item in started["task"]["subtasks"] if item["id"] == by_title["验证结果"])
+        self.assertIsNotNone(active_subtask["active_timer"])
+
+        with mock.patch.object(backend, "now_iso", return_value="2033-06-01T09:01:15+08:00"):
+            status, switched = self.request("PATCH", f"/api/subtasks/{by_title['验证结果']}", {
+                "is_completed": True,
+            })
+        self.assertEqual(status, 200)
+        switched_subtasks = {item["title"]: item for item in switched["subtasks"]}
+        self.assertEqual(switched_subtasks["验证结果"]["actual_seconds"], 75)
+        self.assertIsNotNone(switched_subtasks["执行发布"]["active_timer"])
+        self.assertEqual(switched["active_timer"]["subtask_id"], by_title["执行发布"])
+
+        with mock.patch.object(backend, "now_iso", return_value="2033-06-01T09:02:00+08:00"):
+            status, stopped = self.request("POST", f"/api/tasks/{task_id}/timer/stop")
+        self.assertEqual(status, 200)
+        self.assertEqual(stopped["task"]["actual_seconds"], 120)
+        subtasks = {item["title"]: item for item in stopped["task"]["subtasks"]}
+        self.assertEqual(subtasks["验证结果"]["actual_seconds"], 75)
+        self.assertEqual(subtasks["执行发布"]["actual_seconds"], 45)
+        self.assertIsNone(subtasks["验证结果"]["active_timer"])
+
+        status, backup = self.request("GET", "/api/backup")
+        entries = [item for item in backup["data"]["time_entries"] if item["task_id"] == task_id]
+        self.assertEqual({entry["subtask_id"] for entry in entries}, {by_title["验证结果"], by_title["执行发布"]})
+
     def test_subtasks_progress_and_persistent_timer(self) -> None:
         status, task = self.request("POST", "/api/tasks", {"title": "实现桌面功能"})
         self.assertEqual(status, 201)
@@ -1001,6 +1125,14 @@ class BackendAPITests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_structured_daily_summary_accepts_fast_model_variants(self) -> None:
+        result = backend.structured_daily_summary(
+            '以下是结果：{"outline":[{"title":"完成接口联调"}],'
+            '"details":[{"heading":"接口联调","content":"完成保存与查询验证。"}]}'
+        )
+        self.assertEqual(result["outline"], ["完成接口联调"])
+        self.assertEqual(result["details"], "【接口联调】\n完成保存与查询验证。")
+
     def test_legacy_daily_summary_only_keeps_today_content(self) -> None:
         result = backend.structured_daily_summary(
             "今日成果：完成接口和页面联调。\n做得好的：沟通顺畅。\n明日建议：继续测试。"
